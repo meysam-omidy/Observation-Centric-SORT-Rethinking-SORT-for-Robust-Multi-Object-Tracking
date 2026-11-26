@@ -412,6 +412,7 @@ class ParallelSequenceContractTest(unittest.TestCase):
             seqs=['dancetrack0001', 'dancetrack0002'],
             datasets_dir='datasets',
             detections_dir='detections',
+            detector_name='YOLOXx-ft',
             weights_path='weights.pth',
             sequence_workers=2,
             device=None,

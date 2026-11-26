@@ -60,6 +60,9 @@ class OCSORTTrackerConfig(BaseModel):
     use_byte : bool = False
     use_oru : bool = False
     use_confidence_r : bool = False
+    fixed_r : Literal['sort', 'ocsort'] = 'sort'   # KF's fixed R, see create_sort_kalman
+    calibrated_q : list[list[float]] | None = None   # see fit_constant_noise.py
+    calibrated_r : list[list[float]] | None = None
     use_learned_q : bool = True   # False -> ignore the model's var_q, keep the KF's fixed Q
     q_scale : float = Field(default=1.0, gt=0)
     r_scale : float = Field(default=1.0, gt=0)
@@ -98,8 +101,16 @@ class OCSORTTrackerConfig(BaseModel):
     # Add the row-relative log|S| to the Mahalanobis cost, i.e. rank candidates by
     # Gaussian likelihood instead of distance alone. Needs a candidate-specific R.
     mahalanobis_include_logdet : bool = False
-    # Enlarge each predicted box by k predicted-position std before IoU (0 = off).
+    # Enlarge the predicted box of a LOST track (missed >= 1 frame, >= 2 real
+    # observations) by k predicted-position std per side before IoU (0 = off).
+    # Fresh tracks are skipped: their std is dominated by the initial velocity
+    # variance (~100 px), which would make the box far larger than the detection.
     association_box_expansion_sigma : float = Field(default=0.0, ge=0)
+    # Per-side expansion is capped at this fraction of the box width / height.
+    association_box_expansion_cap : float = Field(default=0.5, gt=0)
+    # Control without uncertainty: enlarge the same lost-track boxes by this
+    # fixed fraction of box width / height per side (0 = off; overrides sigma).
+    association_box_expansion_fixed : float = Field(default=0.0, ge=0)
     # Uncertainty-driven lifecycle, see TrackConfig.max_position_uncertainty.
     max_position_uncertainty : float | None = Field(default=None, gt=0)
     uncertainty_max_age : int = Field(default=90, ge=1)
@@ -1231,17 +1242,34 @@ class OCSORTTracker:
         return out
 
     def _expanded_track_boxes(self, tracks, track_tlbrs: np.ndarray) -> np.ndarray:
-        """Predicted boxes enlarged by k * predicted-position std (k = 0 -> unchanged)."""
+        """Predicted boxes of lost, established tracks enlarged per side by
+        min(k * position std, cap * box size) (k = 0 -> unchanged)."""
         k = self.config.association_box_expansion_sigma
-        if k <= 0:
+        fixed = self.config.association_box_expansion_fixed
+        if k <= 0 and fixed <= 0:
             return track_tlbrs
+        cap = self.config.association_box_expansion_cap
         expanded = np.array(track_tlbrs, dtype=float, copy=True)
+        if not hasattr(self, 'box_expansion_records'):
+            self.box_expansion_records = []
         for row, track in enumerate(tracks):
-            if track.kf is None:
+            # age counts predictions since the last update: 1 = updated last frame.
+            if track.kf is None or track.age < 2 or track.observation_count < 2:
                 continue
-            sigma_x = np.sqrt(max(float(track.kf.P[0, 0]), 0.0))
-            sigma_y = np.sqrt(max(float(track.kf.P[1, 1]), 0.0))
-            expanded[row] += k * np.array([-sigma_x, -sigma_y, sigma_x, sigma_y])
+            width = max(float(expanded[row, 2] - expanded[row, 0]), 0.0)
+            height = max(float(expanded[row, 3] - expanded[row, 1]), 0.0)
+            if fixed > 0:
+                dx, dy = fixed * width, fixed * height
+                capped_x = capped_y = False
+            else:
+                wanted_x = k * np.sqrt(max(float(track.kf.P[0, 0]), 0.0))
+                wanted_y = k * np.sqrt(max(float(track.kf.P[1, 1]), 0.0))
+                dx, dy = min(wanted_x, cap * width), min(wanted_y, cap * height)
+                capped_x, capped_y = wanted_x > cap * width, wanted_y > cap * height
+            expanded[row] += np.array([-dx, -dy, dx, dy])
+            # (age, dx / width, dy / height, capped_x, capped_y) for the cap diagnostic.
+            self.box_expansion_records.append((
+                track.age, dx / max(width, 1e-6), dy / max(height, 1e-6), capped_x, capped_y))
         return expanded
 
     def _learned_r_mahalanobis(

@@ -119,6 +119,8 @@ def tracker_config(
         'use_byte': args.use_byte,
         'use_oru': args.use_oru,
         'use_confidence_r': args.use_confidence_r,
+        'fixed_r': args.fixed_r,
+        **calibrated_noise(args),
         'use_learned_q': args.use_learned_q,
         'q_scale': args.q_scale,
         'r_scale': args.r_scale,
@@ -141,12 +143,26 @@ def tracker_config(
         'learned_r_in_association': getattr(args, 'learned_r_in_association', False),
         'mahalanobis_include_logdet': getattr(args, 'mahalanobis_include_logdet', False),
         'association_box_expansion_sigma': getattr(args, 'association_box_expansion_sigma', 0.0),
+        'association_box_expansion_cap': getattr(args, 'association_box_expansion_cap', 0.5),
+        'association_box_expansion_fixed': getattr(args, 'association_box_expansion_fixed', 0.0),
         'max_position_uncertainty': getattr(args, 'max_position_uncertainty', None),
         'uncertainty_max_age': getattr(args, 'uncertainty_max_age', 90),
         'record_innovations': getattr(args, 'record_innovations', False),
         'log_path': log_path,
         'motion': motion_config(args),
     }
+
+
+def calibrated_noise(args) -> dict:
+    """Constant Q and fixed R of --dataset from a fit_constant_noise.py JSON file."""
+    path = getattr(args, 'calibrated_noise_path', None)
+    if not path:
+        return {}
+    with open(path, encoding='utf-8') as file:
+        fitted = json.load(file)
+    if args.dataset not in fitted:
+        raise KeyError(f'{path} has no calibrated noise for {args.dataset}')
+    return {'calibrated_q': fitted[args.dataset]['Q'], 'calibrated_r': fitted[args.dataset]['R']}
 
 
 def detection_file_path(args, seq: str) -> str:
@@ -208,6 +224,22 @@ def load_config_defaults(parser: argparse.ArgumentParser, argv=None) -> str | No
     return known.config
 
 
+INNOVATION_FIELDS = (
+    'frame', 'track_id', 'gap', 'score', 'nis', 'logdet_s', 'detection_tlbr', 'r_source',
+    'innovation', 'innovation_variance', 'q_trace_xy', 'box_diagonal',
+)
+
+
+def save_innovation_records(records: list[dict], path: str) -> None:
+    """Store one column array per field of the per-update KF innovation records."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    columns = {
+        field: np.asarray([record[field] for record in records], dtype=float)
+        for field in INNOVATION_FIELDS
+    }
+    np.savez_compressed(path, **columns)
+
+
 def run(seq: str, args, motion_engine=None, association_engine=None) -> None:
     print(f'[{seq}] starting')
     started = time.perf_counter()
@@ -239,6 +271,13 @@ def run(seq: str, args, motion_engine=None, association_engine=None) -> None:
     finally:
         if os.path.exists(temporary_path):
             os.remove(temporary_path)
+    if getattr(args, 'record_innovations', False):
+        save_innovation_records(tracker.innovation_records(), f'outputs/{args.tracker_name}/innovations/{seq}.npz')
+    expansion_records = getattr(tracker, 'box_expansion_records', None)
+    if expansion_records:
+        os.makedirs(f'outputs/{args.tracker_name}/box_expansion', exist_ok=True)
+        np.savetxt(f'outputs/{args.tracker_name}/box_expansion/{seq}.csv', np.asarray(expansion_records, dtype=float),
+                   delimiter=',', fmt='%.5g', header='age,dx_over_width,dy_over_height,capped_x,capped_y', comments='')
     elapsed = time.perf_counter() - started
     fps = frame_count / elapsed if elapsed > 0 else float('inf')
     print(f'[{seq}] completed in {elapsed:.2f}s ({fps:.1f} FPS)')
@@ -330,7 +369,7 @@ if __name__ == '__main__':
     p.add_argument('--datasets_dir', type=str, default='C:/Projects/.Datasets')
     p.add_argument('--detections_dir', type=str, default='C:/Projects/.Detections',
                    help='root directory containing detector subfolders')
-    p.add_argument('--detector_name', type=str, default='YOLOXx',
+    p.add_argument('--detector_name', type=str, default='YOLOXx-ft',
                    help='detector subfolder under --detections_dir, e.g. YOLO11x, YOLO26x, YOLOXx')
     p.add_argument('--tracker_name', type=str, default='ocsort-self', help='output subfolder under outputs/')
     p.add_argument(
@@ -391,6 +430,13 @@ if __name__ == '__main__':
     p.add_argument('--no_use_oru', action='store_false', dest='use_oru')
     p.add_argument('--use_confidence_r', action='store_true', default=False,
                    help='wbrt-style simple per-frame confidence R (diag[1,1,10,10]*e^(2(1-conf))); trusts measured scale, overrides learned var_r')
+    p.add_argument('--fixed_r', type=str, default='sort', choices=['sort', 'ocsort'],
+                   help="KF's fixed R when no confidence/learned R applies (also used by the "
+                        "fixed-R Mahalanobis cost): 'sort' = classic SORT matrix (thesis), "
+                        "'ocsort' = original OC-SORT diag([1,1,10,10])")
+    p.add_argument('--calibrated_noise_path', type=str, default=None,
+                   help='JSON from fit_constant_noise.py: per-dataset constant Q and fixed R '
+                        '(replace the default Q and --fixed_r; learned/confidence noise still win)')
     p.add_argument('--use_learned_q', action='store_true', default=True,
                    help="use the model's var_q for process noise Q")
     p.add_argument('--no_use_learned_q', action='store_false', dest='use_learned_q',
@@ -456,7 +502,11 @@ if __name__ == '__main__':
     p.add_argument('--mahalanobis_include_logdet', action='store_true', default=False,
                    help='rank candidates by Gaussian likelihood (adds row-relative log|S| to the distance)')
     p.add_argument('--association_box_expansion_sigma', type=float, default=0.0,
-                   help='enlarge predicted boxes by k predicted-position std before IoU (0 = off)')
+                   help='enlarge predicted boxes of lost tracks by k predicted-position std before IoU (0 = off)')
+    p.add_argument('--association_box_expansion_cap', type=float, default=0.5,
+                   help='cap of the per-side box expansion as a fraction of box width / height')
+    p.add_argument('--association_box_expansion_fixed', type=float, default=0.0,
+                   help='control: enlarge lost-track boxes by this fixed fraction of box size per side (overrides sigma)')
     p.add_argument('--max_position_uncertainty', type=float, default=None,
                    help='delete a lost track when position std / box diagonal exceeds this (replaces max_age)')
     p.add_argument('--uncertainty_max_age', type=int, default=90,

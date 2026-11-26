@@ -19,6 +19,10 @@ class TrackConfig(BaseModel):
     kalman_fusion_blend : float = 1.0
     use_oru : bool = False
     use_confidence_r : bool = False
+    fixed_r : Literal['sort', 'ocsort'] = 'sort'
+    # Constant Q (7x7) and fixed R (4x4) fitted by fit_constant_noise.py; None = default.
+    calibrated_q : list[list[float]] | None = None
+    calibrated_r : list[list[float]] | None = None
     q_scale : float = Field(default=1.0, gt=0)
     r_scale : float = Field(default=1.0, gt=0)
     # False -> never use a learned R; the KF keeps its fixed R (ablation switch).
@@ -108,7 +112,10 @@ class Track:
         if self.config.use_kalman:
             self.kf = create_sort_kalman(np.asarray(bbox, dtype=float), float(score),
                                          use_oru=self.config.use_oru,
-                                         use_confidence_r=self.config.use_confidence_r)
+                                         use_confidence_r=self.config.use_confidence_r,
+                                         fixed_r=self.config.fixed_r,
+                                         calibrated_q=self.config.calibrated_q,
+                                         calibrated_r=self.config.calibrated_r)
         else:
             self.kf = None
 
@@ -339,7 +346,7 @@ class Track:
             self.config.image_height,
         )
 
-    def _record_innovation(self, z: np.ndarray, R: np.ndarray, score: float) -> None:
+    def _record_innovation(self, z: np.ndarray, R: np.ndarray, score: float, bbox) -> None:
         H, x, P = self.kf.H, self.kf.x, self.kf.P
         innovation = (z - H @ x).reshape(4)
         S = H @ P @ H.T + R
@@ -347,6 +354,7 @@ class Track:
             nis = float(innovation @ np.linalg.solve(S, innovation))
         except np.linalg.LinAlgError:
             nis = float('nan')
+        sign, logdet = np.linalg.slogdet(S)
         w, h = np.asarray(self.bbox, dtype=float)[2:4]
         self.innovation_records.append({
             'frame': int(self.current_frame),
@@ -354,6 +362,12 @@ class Track:
             'gap': int(self.age),
             'score': float(score),
             'nis': nis,
+            # log|S| for the Gaussian innovation likelihood; nan if S is not positive definite.
+            'logdet_s': float(logdet) if sign > 0 else float('nan'),
+            'detection_tlbr': np.asarray(bbox, dtype=float).reshape(4).tolist(),
+            # 0 = KF's fixed R (also the fallback before a learned R exists),
+            # 1 = confidence R, 2 = learned R.
+            'r_source': 1 if self.config.use_confidence_r else (0 if R is self.kf.R else 2),
             'innovation': innovation.tolist(),
             'innovation_variance': np.diag(S).tolist(),
             # filterpy's predict(Q=...) does not store Q, so use the last one passed.
@@ -380,7 +394,7 @@ class Track:
             z = tlbr_to_z(bbox)
             R = self.measurement_noise(bbox, score, var_r)
             if getattr(self.config, 'record_innovations', False):
-                self._record_innovation(z, self.kf.R if R is None else R, score)
+                self._record_innovation(z, self.kf.R if R is None else R, score, bbox)
             if R is not None:
                 self.kf.update(z, R=R)
             else:

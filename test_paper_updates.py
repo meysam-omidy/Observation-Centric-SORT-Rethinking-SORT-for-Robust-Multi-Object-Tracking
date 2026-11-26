@@ -138,12 +138,27 @@ class TrackOptionTest(unittest.TestCase):
 class AssociationOptionTest(unittest.TestCase):
     def test_box_expansion_uses_predicted_position_std(self):
         tracker = OCSORTTracker({'association_box_expansion_sigma': 2.0})
-        track = SimpleNamespace(kf=SimpleNamespace(P=np.diag([9.0, 4.0, 1, 1, 1, 1, 1])))
+        P = np.diag([9.0, 4.0, 1, 1, 1, 1, 1])
+        lost = SimpleNamespace(kf=SimpleNamespace(P=P), age=3, observation_count=5)
         boxes = np.array([[10.0, 10.0, 20.0, 30.0]])
-        np.testing.assert_allclose(tracker._expanded_track_boxes([track], boxes),
-                                   [[4.0, 6.0, 26.0, 34.0]])
+        # x: min(2*3, 0.5*10) = 5 (capped); y: min(2*2, 0.5*20) = 4.
+        np.testing.assert_allclose(tracker._expanded_track_boxes([lost], boxes),
+                                   [[5.0, 6.0, 25.0, 34.0]])
+        tracked = SimpleNamespace(kf=SimpleNamespace(P=P), age=1, observation_count=5)
+        fresh = SimpleNamespace(kf=SimpleNamespace(P=P), age=3, observation_count=1)
+        np.testing.assert_allclose(tracker._expanded_track_boxes([tracked, fresh], np.vstack([boxes, boxes])),
+                                   np.vstack([boxes, boxes]))
         tracker.config.association_box_expansion_sigma = 0.0
-        self.assertIs(tracker._expanded_track_boxes([track], boxes), boxes)
+        self.assertIs(tracker._expanded_track_boxes([lost], boxes), boxes)
+
+    def test_fixed_box_expansion_ignores_uncertainty(self):
+        tracker = OCSORTTracker({'association_box_expansion_fixed': 0.25})
+        lost = SimpleNamespace(kf=SimpleNamespace(P=np.diag([1e6, 1e6, 1, 1, 1, 1, 1])),
+                               age=3, observation_count=5)
+        boxes = np.array([[10.0, 10.0, 20.0, 30.0]])
+        np.testing.assert_allclose(tracker._expanded_track_boxes([lost], boxes),
+                                   [[7.5, 5.0, 22.5, 35.0]])
+        self.assertEqual(tracker.box_expansion_records[-1][1:3], (0.25, 0.25))
 
     def test_row_relative_logdet_ignores_invalid_cells(self):
         values = np.array([[3.0, 1.0, 9.0], [np.nan, 5.0, 2.0]])

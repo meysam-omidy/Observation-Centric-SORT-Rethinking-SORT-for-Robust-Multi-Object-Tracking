@@ -3,7 +3,8 @@
 The default staged search first sweeps R with Q=1, selects the best HOTA, then
 sweeps Q at that R.  ``--full_grid`` evaluates the complete Cartesian product.
 Every run has a unique tracker/output name and the final metrics are collected in
-``results/<prefix>-summary.csv``.
+``results/<prefix>-summary.csv``.  Each run uses the Method 3 tracker flags from
+run_benchmark_matrix.py, so a scale of 1 reproduces the benchmarked method.
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from evaluate import evaluate
+from run_benchmark_matrix import METHOD_3_ARGS
 
 
 DEFAULT_Q_SCALES = (0.1, 0.25, 0.5, 1.0)
@@ -66,6 +68,8 @@ def run_experiment(experiment: Experiment, args: argparse.Namespace) -> None:
         '--split', args.split,
         '--datasets_dir', args.datasets_dir,
         '--detections_dir', args.detections_dir,
+        '--detector_name', args.detector_name,
+        *METHOD_3_ARGS,
         '--model_type', 'adaptive_kalman',
         '--weights_path', args.weights_path,
         '--kalman_fusion_blend', '0',
@@ -198,25 +202,22 @@ def main(args: argparse.Namespace) -> None:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description='Sweep final learned Q/R matrix scales and rank DanceTrack HOTA.',
+        description='Sweep final learned Q/R matrix scales and rank HOTA.',
     )
-    parser.add_argument('--dataset', default='DanceTrack', choices=['MOT17', 'MOT20', 'DanceTrack'])
+    parser.add_argument('--dataset', default='DanceTrack', choices=['MOT17', 'MOT20', 'DanceTrack', 'SportsMOT'])
     parser.add_argument('--seqs', type=str, nargs='*', default=None, help='specific sequence names; default = whole split')
     parser.add_argument('--split', default='val')
     parser.add_argument('--datasets_dir', default='C:/Projects/.Datasets')
     parser.add_argument('--detections_dir', default='C:/Projects/.Detections')
+    parser.add_argument('--detector_name', default='YOLOXx-ft')
     parser.add_argument(
         '--weights_path',
-        default=(
-            '../motion-predictor/checkpoints/'
-            'kf_adaptive_kalman_real_low_data_light_transformer_lr_new_kftrackoff2/'
-            'best_model.pth'
-        ),
+        default='../motion-predictor/checkpoints/paper_hybrid_q7/best_model.pth',
     )
     parser.add_argument('--device', default=None)
     parser.add_argument(
-        '--sequence_workers', type=positive_int, default=4,
-        help='parallel sequence workers inside each tracker experiment',
+        '--sequence_workers', type=positive_int, default=1,
+        help='parallel sequence workers inside each tracker experiment (1 = one sequence at a time)',
     )
     parser.add_argument('--prefix', default='adaptive-qr-scale')
     parser.add_argument('--q_scales', nargs='+', type=positive_float, default=list(DEFAULT_Q_SCALES))

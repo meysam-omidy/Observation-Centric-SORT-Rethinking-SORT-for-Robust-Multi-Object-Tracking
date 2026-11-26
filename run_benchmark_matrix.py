@@ -1,7 +1,14 @@
-"""Run the three requested tracker methods over all datasets and detectors.
+"""Run Method 3 with the base and the paper adaptive-Q/R checkpoints over all datasets,
+each with the learned noise as is and with R scaled by R_SCALE, plus fixed-noise
+Kalman baselines and a Q/R source ablation that share the same association.
+make_paper_tables.py turns the resulting summary into the paper tables.
+
+Every method shares the Method 3 tracker flags and differs only in the motion
+checkpoint; the motion engine rebuilds each architecture (Q dim, feature dim,
+history length, gap normalization) from the checkpoint itself.
 
 Metrics, commands, logs, and per-sequence CSVs are kept under
-benchmark_results/method_grid_20260829.  Each tracker output name starts with
+benchmark_results/method_grid_20261111.  Each tracker output name starts with
 the requested method prefix, so it remains identifiable under outputs/ too.
 """
 
@@ -18,41 +25,178 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parent
-RESULTS_ROOT = ROOT / "benchmark_results" / "method_grid_20260829"
-DATASETS = ("MOT17", "MOT20", "DanceTrack")
-# The requested "YOLO6x" is not present in C:/Projects/.Detections; this is
-# the available third detector and is also named in run_tracker.py's help.
-DETECTORS = ("YOLOXx", "YOLO11x", "YOLO26x")
+RESULTS_ROOT = ROOT / "benchmark_results" / "method_grid_20261111"
+DATASETS = ("MOT17", "MOT20", "DanceTrack", "SportsMOT")
+DETECTORS = ("YOLOXx-ft",)
+# DETECTORS = ("YOLOXx", "YOLO11x", "YOLO26x")
+
+MOTION_CHECKPOINTS = "../motion-predictor/checkpoints"
+METHOD_3_ARGS = [
+    "--legacy_post_assignment_iou_gate",
+    "--use_mahalanobis_cost",
+    "--mahalanobis_cost_coefficient", "0.1",
+    "--use_learned_association",
+    "--association_weights_path", "checkpoints/association_multidataset_v2/best_model.pth",
+    "--association_cost_weight", "1.0",
+    "--suppress_duplicate_track_births",
+    "--cleanup_duplicate_tracks",
+    "--prioritize_mature_tracks",
+]
+# Checkpoint folder -> what it was trained with (read from its saved args).
+# All are transformers with d_model 32, 3 layers, dim_ff 64, 2-layer Q/R heads.
+PAPER_CHECKPOINTS = {
+    "paper_thesis_proxy": "proxy objective, Q dim 4, 15-D features",
+    "paper_innovation_q7": "innovation objective, Q dim 7, 15-D features",
+    "paper_hybrid_q7": "hybrid objective, Q dim 7, 15-D features",
+    "paper_innovation_q7_ctx_robust": "innovation objective (Student-t, gate 18.47), Q dim 7, 18-D detection-context features",
+}
 
 METHODS = {
-    "method_1": [
-        "--weights_path", "motion_model_weights/transformer-encoder-d256-ff512-6l-ft.pth",
-        "--model_type", "transformer",
-        "--use_oru",
-        "--legacy_post_assignment_iou_gate",
-        "--reupdate_type", "relative",
+    # "method_1": [
+    #     "--weights_path", "motion_model_weights/transformer-encoder-d256-ff512-6l-ft.pth",
+    #     "--model_type", "transformer",
+    #     "--use_oru",
+    #     "--legacy_post_assignment_iou_gate",
+    #     "--reupdate_type", "relative",
+    # ],
+    # "method_2": [
+    #     "--no_motion",
+    #     "--use_confidence_r",
+    #     "--reupdate_type", "none",
+    #     "--use_byte",
+    #     "--use_oru",
+    #     "--legacy_post_assignment_iou_gate",
+    # ],
+    # d_model 64, 1 layer, dim_ff 128, 1-layer Q/R heads, Q dim 4, 15-D features.
+    "method_3_base": [
+        *METHOD_3_ARGS,
+        "--weights_path", f"{MOTION_CHECKPOINTS}/kf_adaptive_kalman_real_low_data_lightvv_1l_transformer_newarch_kftrackoff/best_model.pth",
     ],
-    "method_2": [
-        "--no_motion",
-        "--use_confidence_r",
-        "--reupdate_type", "none",
-        "--use_byte",
-        "--use_oru",
-        "--legacy_post_assignment_iou_gate",
-    ],
-    "method_3": [
-        "--legacy_post_assignment_iou_gate",
-        "--use_mahalanobis_cost",
-        "--mahalanobis_cost_coefficient", "0.1",
-        "--use_learned_association",
-        "--association_weights_path", "checkpoints/association_multidataset_v2/best_model.pth",
-        "--association_cost_weight", "1.0",
-        "--suppress_duplicate_track_births",
-        "--cleanup_duplicate_tracks",
-        "--prioritize_mature_tracks",
-        "--weights_path", "../motion-predictor/checkpoints/kf_adaptive_kalman_real_low_data_lightvv_transformer_newarch_kftrackoff/best_model.pth",
-    ],
+    **{
+        f"method_3_{name}": [*METHOD_3_ARGS, "--weights_path", f"{MOTION_CHECKPOINTS}/{name}/best_model.pth"]
+        for name in PAPER_CHECKPOINTS
+    },
 }
+# Q/R sweeps on DanceTrack and MOT17 (hybrid_q7) peaked at R/Q = 10 on both, so
+# every method is also run with the learned R scaled by 10 (Q unchanged).
+R_SCALE = "10"
+METHODS.update({
+    f"{method}_r{R_SCALE}": [*method_args, "--r_scale", R_SCALE]
+    for method, method_args in list(METHODS.items())
+})
+# Fixed-noise baselines: same Method 3 association, but the network's Q/R are
+# ignored (with kalman_fusion_blend 0 the checkpoint then has no effect).
+# fixed_q_confidence_r matches the "fixedq-confr" control of run_qr_scale_sweep.py.
+FIXED_NOISE_WEIGHTS = f"{MOTION_CHECKPOINTS}/paper_hybrid_q7/best_model.pth"
+METHODS.update({
+    "method_3_fixed_kf": [
+        *METHOD_3_ARGS, "--weights_path", FIXED_NOISE_WEIGHTS,
+        "--no_use_learned_q", "--no_use_learned_r",
+    ],
+    "method_3_fixed_q_confidence_r": [
+        *METHOD_3_ARGS, "--weights_path", FIXED_NOISE_WEIGHTS,
+        "--no_use_learned_q", "--use_confidence_r",
+    ],
+})
+# Q/R source ablation of the main model (hybrid_q7).  Together with fixed_kf,
+# fixed_q_confidence_r and method_3_paper_hybrid_q7 this fills the grid
+# Q in {fixed, learned} x R in {fixed, confidence, learned}.
+ABLATION_WEIGHTS = f"{MOTION_CHECKPOINTS}/paper_hybrid_q7/best_model.pth"
+METHODS.update({
+    "method_3_ablation_learned_q_fixed_r": [
+        *METHOD_3_ARGS, "--weights_path", ABLATION_WEIGHTS, "--no_use_learned_r",
+    ],
+    "method_3_ablation_fixed_q_learned_r": [
+        *METHOD_3_ARGS, "--weights_path", ABLATION_WEIGHTS, "--no_use_learned_q",
+    ],
+    "method_3_ablation_learned_q_confidence_r": [
+        *METHOD_3_ARGS, "--weights_path", ABLATION_WEIGHTS, "--use_confidence_r",
+    ],
+})
+# The default fixed R ("sort") is the classic SORT matrix: it ignores the measured
+# box area and is not positive semidefinite, which breaks learned Q + fixed R.
+# These rows use the original OC-SORT R = diag([1,1,10,10]) instead.
+METHODS.update({
+    "method_3_fixed_kf_ocsort_r": [
+        *METHOD_3_ARGS, "--weights_path", FIXED_NOISE_WEIGHTS,
+        "--no_use_learned_q", "--no_use_learned_r", "--fixed_r", "ocsort",
+    ],
+    "method_3_ablation_learned_q_ocsort_r": [
+        *METHOD_3_ARGS, "--weights_path", ABLATION_WEIGHTS,
+        "--no_use_learned_r", "--fixed_r", "ocsort",
+    ],
+    "method_3_ablation_fixed_q_learned_r_ocsort_r": [
+        *METHOD_3_ARGS, "--weights_path", ABLATION_WEIGHTS,
+        "--no_use_learned_q", "--fixed_r", "ocsort",
+    ],
+})
+# Every learned model again with a valid fixed R.  Learned Q and R stay in the
+# filter; the fixed R only reaches the Mahalanobis cost and updates that have no
+# learned R yet.  These rows are the paper's main table.
+LEARNED_METHODS = ["method_3_base", *(f"method_3_{name}" for name in PAPER_CHECKPOINTS)]
+METHODS.update({
+    f"{method}_ocsort_r": [*METHODS[method], "--fixed_r", "ocsort"]
+    for method in LEARNED_METHODS
+})
+
+# Calibrated constant-noise baseline: diagonal Q and R fitted per dataset by
+# maximum innovation likelihood on the train split (fit_constant_noise.py).
+CALIBRATED_NOISE_PATH = f"configs/calibrated_noise_{DETECTORS[0].lower()}.json"
+METHODS.update({
+    "method_3_fixed_kf_calibrated": [
+        *METHOD_3_ARGS, "--weights_path", FIXED_NOISE_WEIGHTS,
+        "--no_use_learned_q", "--no_use_learned_r",
+        "--calibrated_noise_path", CALIBRATED_NOISE_PATH,
+    ],
+    # One Q/R fitted to all four train splits at once (equal dataset weight),
+    # like the single learned checkpoint trained on all four.
+    "method_3_fixed_kf_calibrated_pooled": [
+        *METHOD_3_ARGS, "--weights_path", FIXED_NOISE_WEIGHTS,
+        "--no_use_learned_q", "--no_use_learned_r",
+        "--calibrated_noise_path", CALIBRATED_NOISE_PATH.replace("calibrated_noise_", "calibrated_noise_pooled_"),
+    ],
+})
+
+# Consumers of the predicted uncertainty: does calibrated, adaptive noise pay off
+# once the tracker uses it?  Run on DanceTrack and SportsMOT only, for the learned
+# hybrid and the pooled fitted constant.
+#   unc<t>:    delete a lost track once its predicted position std exceeds t box
+#              diagonals (replaces max_age 30; hard cap uncertainty_max_age 90).
+#              For a constant Q this is a fixed, box-size-dependent age limit.
+#   boxexp<k>_lost: enlarge the predicted box of a lost track (missed >= 1
+#              frame, >= 2 observations) by k position std per side, capped at
+#              0.5 box width/height, before IoU.  (The earlier uncapped variant
+#              enlarged fresh tracks by ~100 px and collapsed; it was dropped.)
+#   lrassoc:   learned per-candidate R in the Mahalanobis cost (learned only; a
+#              constant R has no per-candidate R), _logdet adds row-relative
+#              log|S| (likelihood ranking; a no-op for any constant R).
+CONSUMER_DATASETS = ("DanceTrack", "SportsMOT")
+CONSUMER_BASES = ("method_3_paper_hybrid_q7_ocsort_r", "method_3_fixed_kf_calibrated_pooled")
+UNCERTAINTY_THRESHOLDS = ("0.25", "0.5", "1.0", "2.0")
+BOX_EXPANSION_SIGMAS = ("1", "2")
+CONSUMER_METHODS = {}
+for base in CONSUMER_BASES:
+    for threshold in UNCERTAINTY_THRESHOLDS:
+        CONSUMER_METHODS[f"{base}_unc{round(float(threshold) * 100):03d}"] = [
+            *METHODS[base], "--max_position_uncertainty", threshold]
+    for sigma in BOX_EXPANSION_SIGMAS:
+        CONSUMER_METHODS[f"{base}_boxexp{sigma}_lost"] = [
+            *METHODS[base], "--association_box_expansion_sigma", sigma]
+# Control for boxexp1_lost: the same lost-track gating, but a FIXED per-side buffer
+# (fraction of box size, no uncertainty).  0.25 ~ the median uncertainty-driven
+# expansion on DanceTrack (0.23 box widths), 0.5 = the cap.  Run on the hybrid,
+# whose DanceTrack gain it has to explain away.
+BOX_FIXED_FRACTIONS = ("0.25", "0.5")
+for fraction in BOX_FIXED_FRACTIONS:
+    CONSUMER_METHODS[f"method_3_paper_hybrid_q7_ocsort_r_boxfix{round(float(fraction) * 100):03d}_lost"] = [
+        *METHODS["method_3_paper_hybrid_q7_ocsort_r"], "--association_box_expansion_fixed", fraction]
+CONSUMER_METHODS["method_3_paper_hybrid_q7_ocsort_r_lrassoc"] = [
+    *METHODS["method_3_paper_hybrid_q7_ocsort_r"], "--learned_r_in_association"]
+CONSUMER_METHODS["method_3_paper_hybrid_q7_ocsort_r_lrassoc_logdet"] = [
+    *METHODS["method_3_paper_hybrid_q7_ocsort_r"], "--learned_r_in_association",
+    "--mahalanobis_include_logdet"]
+METHODS.update(CONSUMER_METHODS)
+METHOD_DATASETS = {method: CONSUMER_DATASETS for method in CONSUMER_METHODS}
 
 SUMMARY_FIELDS = [
     "method", "dataset", "split", "detector", "tracker_name", "exit_code",
@@ -150,7 +294,7 @@ def main() -> None:
         if run.get("exit_code") == 0 and run.get("metrics")
     }
     for method, method_args in METHODS.items():
-        for dataset in DATASETS:
+        for dataset in METHOD_DATASETS.get(method, DATASETS):
             for detector in DETECTORS:
                 if (method, dataset, detector) in completed_keys:
                     print(f"skipping completed {method}_{dataset.lower()}_{detector.lower()}", flush=True)

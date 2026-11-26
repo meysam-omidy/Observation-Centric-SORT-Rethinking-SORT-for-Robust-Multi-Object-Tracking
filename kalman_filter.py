@@ -15,7 +15,9 @@ from utils import (
 
 
 def create_sort_kalman(tlbr: np.ndarray, score: float, use_oru: bool = False,
-                       use_confidence_r: bool = False) -> FilterPyKalman:
+                       use_confidence_r: bool = False,
+                       fixed_r: str = 'sort',
+                       calibrated_q=None, calibrated_r=None) -> FilterPyKalman:
     """
     Standard linear KF for SORT (7-D state: x, y, s, r, vx, vy, vs).
 
@@ -30,6 +32,15 @@ def create_sort_kalman(tlbr: np.ndarray, score: float, use_oru: bool = False,
     use_confidence_r=True:  wbrt-style simple diagonal R = diag([1,1,10,10])·e^(2(1-conf)),
                    which TRUSTS measured scale (area var 10). Confirmed to recover ~0.05 AssA
                    on DanceTrack vs the 2e7 form. Track.update recomputes the same R per frame.
+
+    fixed_r selects the R used when neither confidence R nor a learned R applies
+    (it is also the R of the fixed-R Mahalanobis cost):
+      'sort'   (default, thesis results): the classic SORT matrix above, scaled once by
+               the birth confidence. Note it is not positive semidefinite (r-variance 0).
+      'ocsort': original OC-SORT R = diag([1,1,10,10]), constant.
+
+    calibrated_q / calibrated_r (7x7 / 4x4, from fit_constant_noise.py) replace the
+    constant Q and the fixed R; confidence R still takes precedence over calibrated_r.
     """
     kf = KalmanFilter(7, 4) if use_oru else FilterPyKalman(7, 4)
     kf.F = np.array(
@@ -53,7 +64,11 @@ def create_sort_kalman(tlbr: np.ndarray, score: float, use_oru: bool = False,
         ],
         dtype=float,
     )
-    if use_confidence_r:
+    if fixed_r == 'ocsort' and not use_confidence_r:
+        # Original OC-SORT measurement noise: constant diag([1,1,10,10]).
+        kf.R = np.eye(4)
+        kf.R[2:, 2:] *= 10
+    elif use_confidence_r:
         kf.R = np.eye(4)
     else:
         kf.R = np.array(
@@ -65,12 +80,17 @@ def create_sort_kalman(tlbr: np.ndarray, score: float, use_oru: bool = False,
             ],
             dtype=float,
         )
-    kf.R[2:, 2:] *= 10
-    kf.R *= np.e ** (2 * (1 - float(score)))
+    if fixed_r != 'ocsort' or use_confidence_r:
+        kf.R[2:, 2:] *= 10
+        kf.R *= np.e ** (2 * (1 - float(score)))
     kf.P[4:, 4:] *= 1000
     kf.P *= 10.0
     kf.Q[-1, -1] *= 0.01
     kf.Q[4:, 4:] *= 0.01
+    if calibrated_q is not None:
+        kf.Q = np.array(calibrated_q, dtype=float)
+    if calibrated_r is not None and not use_confidence_r:
+        kf.R = np.array(calibrated_r, dtype=float)
     z = tlbr_to_z(tlbr)
     kf.x[:4] = z
     if use_oru:
