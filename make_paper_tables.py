@@ -6,6 +6,8 @@ Writes Markdown (for reading) and LaTeX booktabs (for the paper) versions of
   3. r_scale:     each learned model unscaled vs with R scaled by R_SCALE
   4. calibration: innovation NLL, 95% coverage and sharpness per dataset, from
                   analyze_calibration.py's calibration.csv
+  5. consumers:   uncertainty consumers vs their base model (per-sequence means)
+  6. test:        evaluation-server scores from test_results/ (see load_test_scores)
 into <RESULTS_ROOT>/tables/.  Missing runs are shown as "-", so the script can
 be rerun while the matrix is still filling in.  Best value per column is bold.
 """
@@ -13,13 +15,16 @@ be rerun while the matrix is still filling in.  Best value per column is bold.
 from __future__ import annotations
 
 import csv
+import json
 import sys
+import zipfile
 
 import numpy as np
 
 from significance_tests import compare, per_sequence
 from run_benchmark_matrix import (CONSUMER_BASES, CONSUMER_DATASETS, CONSUMER_METHODS, DATASETS,
-                                  R_SCALE, RESULTS_ROOT)
+                                  DETECTORS, METHOD_DATASETS, R_SCALE, RESULTS_ROOT, ROOT,
+                                  TRANSFER_DETECTORS, TRANSFER_METHODS)
 
 
 MODEL_NAMES = {
@@ -58,13 +63,14 @@ ABLATION_ROWS = {
 LOWER_IS_BETTER = {"IDSW"}
 
 
-def load_metrics() -> dict[tuple[str, str], dict[str, str]]:
+def load_metrics(detector: str = DETECTORS[0]) -> dict[tuple[str, str], dict[str, str]]:
+    """(method, dataset) -> summary row, for one detector (default: the main one)."""
     path = RESULTS_ROOT / "benchmark_summary.csv"
     with path.open(encoding="utf-8") as f:
         return {
             (row["method"], row["dataset"]): row
             for row in csv.DictReader(f)
-            if row["exit_code"] == "0" and row["HOTA"]
+            if row["exit_code"] == "0" and row["HOTA"] and row["detector"] == detector
         }
 
 
@@ -83,6 +89,8 @@ def mean(values: list[float | None]) -> float | None:
 def fmt(number: float | None, metric: str) -> str:
     if number is None:
         return "-"
+    if metric.startswith("test_"):   # servers report one decimal
+        return f"{number:.1f}"
     return f"{number:.0f}" if metric == "IDSW" else f"{number:.2f}"
 
 
@@ -341,14 +349,365 @@ def consumer_table(metrics):
     return "\n".join(md) + "\n", "\n".join(tex) + "\n"
 
 
+TEST_RESULTS_DIR = ROOT / "test_results"
+TEST_ROWS = {
+    "method_3_fixed_kf_ocsort_r": "Fixed KF (OC-SORT Q, R)",
+    "method_3_fixed_kf_calibrated_pooled": "Fixed KF (one Q, R fitted on all datasets)",
+    "method_3_fixed_kf_calibrated_pooled_boxexp1_lost": "  + lost-track IoU boxes enlarged by 1 std",
+    "method_3_paper_hybrid_q7_ocsort_r": "Learned hybrid (Q7)",
+    "method_3_paper_hybrid_q7_ocsort_r_boxexp1_lost": "  + lost-track IoU boxes enlarged by 1 std",
+}
+TEST_METRICS = ("HOTA", "DetA", "AssA", "IDF1", "MOTA")
+# Published OC-SORT test results (own YOLOX-X detector, interpolated); check against the paper.
+PUBLISHED_OCSORT = {
+    "MOT17": {"HOTA": 63.2},
+    "MOT20": {"HOTA": 62.1},
+    "DanceTrack": {"HOTA": 55.1, "DetA": 80.3, "AssA": 38.3, "IDF1": 54.6, "MOTA": 92.0},
+}
+
+
+def load_test_scores() -> dict[tuple[str, str], dict[str, float]]:
+    """(method, dataset) -> server scores, from test_results/<method>_<dataset>_<detector>.zip
+    (the CodaLab result zip holding scores.json) or a hand-written .json with the same name
+    and keys (for servers that only show the scores on a web page, e.g. MOTChallenge)."""
+    scores, seen = {}, {}
+    if not TEST_RESULTS_DIR.is_dir():
+        return scores
+    for path in sorted(TEST_RESULTS_DIR.iterdir()):
+        if path.suffix == ".zip":
+            with zipfile.ZipFile(path) as archive:
+                names = archive.namelist()
+                if "scores.json" in names:           # DanceTrack CodaLab
+                    raw = archive.read("scores.json")
+                    data = json.loads(raw)
+                elif "scores.txt" in names:          # SportsMOT CodaLab: "KEY: value" lines
+                    raw = archive.read("scores.txt")
+                    data = dict(line.split(":", 1) for line in raw.decode().splitlines() if ":" in line)
+                else:
+                    continue
+                # Two downloads of the same server result are byte-identical, including the
+                # server's elapsed time; flag them, since distinct runs never match exactly.
+                key = raw + archive.read("metadata") if "metadata" in names else None
+                if key is not None and key in seen:
+                    print(f"WARNING: {path.name} has the same server result as {seen[key]} "
+                          "(same scores and elapsed time): probably the wrong result downloaded",
+                          file=sys.stderr)
+                if key is not None:
+                    seen.setdefault(key, path.name)
+        elif path.suffix == ".json":
+            data = json.loads(path.read_text(encoding="utf-8"))
+        else:
+            continue
+        for dataset in DATASETS:
+            marker = f"_{dataset.lower()}_"
+            if marker in path.stem:
+                method = path.stem.split(marker)[0]
+                scores[(method, dataset)] = {k.strip(): float(v) for k, v in data.items()}
+    return scores
+
+
+def test_table(_metrics):
+    scores = load_test_scores()
+    datasets = [d for d in DATASETS if any(dataset == d for _, dataset in scores)]
+    if not datasets:
+        return "### Test split\n\nNo test results in test_results/ yet.\n", "% no test results yet\n"
+    # Only the metrics a server reported for at least one of our rows (MOTChallenge: HOTA only).
+    columns = [(d, m) for d in datasets for m in TEST_METRICS
+               if any(m in s for (_, dataset), s in scores.items() if dataset == d)]
+    header = ["Method"] + [f"{d} {m}" for d, m in columns] + ["Mean HOTA"]
+    column_metrics = [f"test_{m}" for _, m in columns] + ["test_HOTA"]
+
+    def with_mean(source) -> list[float | None]:
+        hota = [source.get(d, {}).get("HOTA") for d in datasets]
+        return [source.get(d, {}).get(m) for d, m in columns] + [mean(hota)]
+
+    names, rows = [], []
+    if any(d in PUBLISHED_OCSORT for d in datasets):
+        names.append("OC-SORT (published)")
+        rows.append(with_mean(PUBLISHED_OCSORT))
+    for method, name in TEST_ROWS.items():
+        row = with_mean({d: scores.get((method, d), {}) for d in datasets})
+        if any(v is not None for v in row):
+            names.append(name)
+            rows.append(row)
+    note = ("Scores returned by the evaluation servers (combined over all test sequences); "
+            "MOTChallenge reports only HOTA for these submissions. Mean HOTA is the unweighted "
+            "mean over the datasets. All our rows use the same YOLOX-X fine-tuned detections and "
+            "OC-SORT's linear interpolation of gaps < 20 frames; settings were fixed on val "
+            "before submission. OC-SORT (published) uses its own detectors.")
+    return render("Test split results", "tab:test", header, names, rows, column_metrics,
+                  note_md=note, note_tex=note.replace("<", "$<$"))
+
+
+TRANSFER_NAMES = {
+    "method_3_fixed_kf_ocsort_r": "Fixed KF (OC-SORT Q, R)",
+    "method_3_fixed_kf_calibrated_pooled": "Fixed KF (one Q, R fitted on all datasets)",
+    "method_3_paper_hybrid_q7_ocsort_r": "Learned hybrid (Q7)",
+    "method_3_paper_hybrid_q7_ocsort_r_boxexp1_lost": "  + lost-track IoU boxes enlarged by 1 std",
+}
+TRANSFER_HYBRID = "method_3_paper_hybrid_q7_ocsort_r"
+TRANSFER_CONSTANTS = ("method_3_fixed_kf_ocsort_r", "method_3_fixed_kf_calibrated_pooled")
+
+
+def transfer_table(_metrics):
+    """Detector transfer on val: combined HOTA per detector x dataset, then the hybrid's
+    paired per-sequence HOTA difference to each constant over all val sequences."""
+    detectors = (DETECTORS[0], *TRANSFER_DETECTORS)
+    by_detector = {d: load_metrics(d) for d in detectors}
+    header = ["Noise model"] + [f"{det} {ds}" for det in detectors for ds in DATASETS] + \
+             [f"{det} mean" for det in detectors]
+    column_metrics = ["HOTA"] * (len(header) - 1)
+    rows = []
+    for method in TRANSFER_METHODS:
+        values = {det: [value(by_detector[det], method, ds, "HOTA")
+                        if ds in METHOD_DATASETS.get(method, DATASETS) else None for ds in DATASETS]
+                  for det in detectors}
+        rows.append([v for det in detectors for v in values[det]] +
+                    [mean(values[det]) for det in detectors])
+    note = ("Val split, combined HOTA. The held-out detectors were seen neither by the learned "
+            "model nor by the fitted constants (both fitted with YOLOX-X detections and used "
+            "unchanged); detection thresholds are identical for all rows. The enlargement is "
+            "evaluated on DanceTrack and SportsMOT only.")
+    md, tex = render("Transfer to detectors unseen in training", "tab:transfer", header,
+                     list(TRANSFER_NAMES.values()), rows, column_metrics, note_md=note, note_tex=note)
+
+    rng = np.random.default_rng(0)
+    paired_md = ["", "Learned hybrid minus each constant, per val sequence over all four datasets "
+                 "(mean [95% bootstrap CI], Wilcoxon p, n sequences):", "",
+                 "| Detector | vs " + " | vs ".join(TRANSFER_NAMES[c] for c in TRANSFER_CONSTANTS) + " |",
+                 "|---|" + "---|" * len(TRANSFER_CONSTANTS)]
+    for det in detectors:
+        cells = []
+        for constant in TRANSFER_CONSTANTS:
+            diffs = []
+            for ds in DATASETS:
+                hybrid, reference = per_sequence(TRANSFER_HYBRID, ds, det), per_sequence(constant, ds, det)
+                diffs += [hybrid[s]["HOTA"] - reference[s]["HOTA"] for s in sorted(set(hybrid) & set(reference))]
+            if not diffs:
+                cells.append("-")
+                continue
+            r = compare(np.array(diffs), rng)
+            p = "-" if r["p_value"] is None else f"{r['p_value']:.3f}"
+            cells.append(f"{r['mean_diff']:+.2f} [{r['ci_low']:+.2f}, {r['ci_high']:+.2f}], "
+                         f"p={p}, n={len(diffs)}")
+        paired_md.append(f"| {det} | " + " | ".join(cells) + " |")
+    return md + "\n".join(paired_md) + "\n", tex
+
+
+# ---------------------------------------------------------------------------
+# Paper tables (SPL).  The paper's pipeline drops the learned association scorer
+# ("_noassoc"); the tables above are the supplementary material.
+# ---------------------------------------------------------------------------
+PAPER_DETECTORS = (DETECTORS[0], *TRANSFER_DETECTORS)
+PAPER_CALIBRATION_ROWS = {
+    "method_3_fixed_kf_ocsort_r": "OC-SORT constant",
+    "method_3_fixed_kf_calibrated": "Constant fitted per dataset",
+    "method_3_fixed_kf_calibrated_pooled": "Constant fitted on all",
+    "method_3_paper_hybrid_q7_ocsort_r": "Learned (ours)",
+}
+PAPER_LEARNED = "method_3_paper_hybrid_q7_ocsort_r"
+PAPER_TRACKING_ROWS = {
+    "method_3_fixed_kf_ocsort_r_noassoc": "OC-SORT constant",
+    "method_3_fixed_kf_calibrated_pooled_noassoc": "Constant fitted on all",
+    "method_3_paper_hybrid_q7_ocsort_r_noassoc": "Learned (ours)",
+    "method_3_paper_hybrid_q7_ocsort_r_boxexp1_lost_noassoc": "  + lost-box enlargement",
+}
+PAPER_CONSUMER_ROWS = {   # base -> [(suffix, label)]; method = base + suffix + "_noassoc"
+    "method_3_paper_hybrid_q7_ocsort_r": [
+        ("", "as is"),
+        ("_boxexp1_lost", "lost boxes enlarged by 1 std"),
+        ("_boxfix025_lost", "lost boxes enlarged by fixed 0.25 box"),
+        ("_boxfix050_lost", "lost boxes enlarged by fixed 0.5 box"),
+        ("_unc050", "delete lost track at std > 0.5 diag."),
+    ],
+    "method_3_fixed_kf_calibrated_pooled": [
+        ("", "as is"),
+        ("_boxexp1_lost", "lost boxes enlarged by 1 std"),
+        ("_unc050", "delete lost track at std > 0.5 diag."),
+    ],
+}
+
+
+def render_text(title: str, label: str, header: list[str], rows: list[list[str]],
+                note: str, wide: bool = True, tex_header: list[str] | None = None) -> tuple[str, str]:
+    """Markdown + LaTeX for preformatted cells; "**x**" marks bold, " " indentation."""
+    md = [f"### {title}", "", note, "", "| " + " | ".join(header) + " |", "|" + "---|" * len(header)]
+    md += ["| " + " | ".join(row) + " |" for row in rows]
+
+    def tex_cell(cell: str) -> str:
+        cell = cell.replace(" ", "\\ ").replace("%", "\\%").replace(">", "$>$").replace("<", "$<$")
+        cell = cell.replace("±", "$\\pm$").replace("Δ", "$\\Delta$")
+        if cell.startswith("**") and cell.endswith("**"):
+            cell = f"\\textbf{{{cell[2:-2]}}}"
+        return cell.replace("*", "$^{*}$")
+
+    env = "table*" if wide else "table"
+    tex = [f"\\begin{{{env}}}[t]", "\\centering", f"\\caption{{{title}. {tex_cell(note)}}}",
+           f"\\label{{{label}}}", "\\resizebox{\\linewidth}{!}{%",
+           "\\begin{tabular}{l" + "c" * (len(header) - 1) + "}", "\\toprule",
+           " & ".join(tex_cell(h) for h in (tex_header or header)) + " \\\\", "\\midrule"]
+    tex += [" & ".join(tex_cell(c) for c in row) + " \\\\" for row in rows]
+    tex += ["\\bottomrule", "\\end{tabular}}", f"\\end{{{env}}}"]
+    return "\n".join(md) + "\n", "\n".join(tex) + "\n"
+
+
+def bold_extreme(values: list[float | None], texts: list[str], lowest: bool) -> list[str]:
+    present = [v for v in values if v is not None]
+    if not present:
+        return texts
+    target = min(present) if lowest else max(present)
+    return [f"**{t}**" if v is not None and v == target else t for v, t in zip(values, texts)]
+
+
+def paper_calibration_table(_metrics):
+    """Table 1: calibration per detector, as means over the four datasets, plus the
+    learned model's paired per-sequence wins over each constant (ECE / NLL)."""
+    from analyze_calibration import OUT_DIR as CALIBRATION_DIR
+
+    def read(path):
+        if not path.exists():
+            return []
+        with path.open(encoding="utf-8") as f:
+            return list(csv.DictReader(f))
+
+    columns = (("ece", "ECE"), ("nll", "NLL"), ("cov95", "Cov95"), ("sharp_pos", "Std %"))
+    header = ["Noise model"] + [f"{det} {label}" for det in PAPER_DETECTORS for _, label in columns] + \
+             [f"{det} learned better (ECE / NLL)" for det in PAPER_DETECTORS]
+    cells = {method: [] for method in PAPER_CALIBRATION_ROWS}
+    wins = {method: [] for method in PAPER_CALIBRATION_ROWS}
+    for det in PAPER_DETECTORS:
+        directory = CALIBRATION_DIR if det == DETECTORS[0] else CALIBRATION_DIR / det.lower()
+        data = {(r["method"], r["dataset"]): r for r in read(directory / "calibration.csv")}
+        paired = {(r["baseline"], r["metric"]): r for r in read(directory / "calibration_paired.csv")
+                  if r["dataset"] == "All"}
+        for field, _ in columns:
+            values = []
+            for method in PAPER_CALIBRATION_ROWS:
+                per_dataset = [float(data[(method, d)][field]) for d in DATASETS if (method, d) in data]
+                values.append(float(np.mean(per_dataset)) if len(per_dataset) == len(DATASETS) else None)
+            if field == "nll":
+                texts = ["-" if v is None else (">1000" if v >= 1000 else f"{v:.1f}") for v in values]
+                texts = bold_extreme(values, texts, lowest=True)
+            elif field == "ece":
+                texts = bold_extreme(values, ["-" if v is None else f"{v:.3f}" for v in values], lowest=True)
+            elif field == "cov95":
+                texts = ["-" if v is None else f"{v:.2f}" for v in values]
+            else:
+                texts = ["-" if v is None else f"{100 * v:.1f}" for v in values]
+            for method, text in zip(PAPER_CALIBRATION_ROWS, texts):
+                cells[method].append(text)
+        for method in PAPER_CALIBRATION_ROWS:
+            if method == PAPER_LEARNED:
+                wins[method].append("")
+                continue
+            parts = []
+            for metric in ("ece", "nll"):
+                r = paired.get((method, metric))
+                if r is None:
+                    parts.append("-")
+                    continue
+                star = "*" if r["p_value"] and float(r["p_value"]) < 0.05 else ""
+                parts.append(f"{r['wins']}/{r['n']}{star}")
+            wins[method].append(" / ".join(parts))
+    rows = [[name, *cells[m], *wins[m]] for m, name in PAPER_CALIBRATION_ROWS.items()]
+    note = ("Innovation calibration on the val split, on the correctly associated Kalman updates common "
+            "to all compared models; each value is the mean over MOT17, MOT20, DanceTrack and SportsMOT. "
+            "ECE: mean |coverage - nominal| over the 10-90% chi-square(4) levels; NLL: median Gaussian "
+            "innovation NLL; Cov95: share inside the 95% region (ideal 0.95); Std %: median predicted "
+            "position std in % of the box diagonal. Every noise model was fitted or trained with "
+            f"{DETECTORS[0]} detections; {' and '.join(TRANSFER_DETECTORS)} are unseen. Learned better: "
+            "val sequences (of all four datasets) on which the learned model has the lower ECE / NLL; "
+            "* Wilcoxon signed-rank p < 0.05.")
+    return render_text("Calibration of the Kalman innovations", "tab:paper_calibration", header, rows, note)
+
+
+def paper_tracking_table(_metrics):
+    """Table 2: tracking HOTA without the association scorer: val (combined) and test
+    per dataset, plus the val mean with the unseen detectors."""
+    by_detector = {det: load_metrics(det) for det in PAPER_DETECTORS}
+    scores = load_test_scores()
+    header = (["Noise model"] + [f"Val {d}" for d in DATASETS] + ["Val mean"]
+              + [f"Test {d}" for d in DATASETS] + ["Test mean"]
+              + [f"{det} val mean" for det in TRANSFER_DETECTORS])
+    names = ["OC-SORT (published)"] + list(PAPER_TRACKING_ROWS.values())
+    numeric = [[None] * (len(DATASETS) + 1)
+               + [PUBLISHED_OCSORT.get(d, {}).get("HOTA") for d in DATASETS] + [None]
+               + [None] * len(TRANSFER_DETECTORS)]
+    for method in PAPER_TRACKING_ROWS:
+        val = [value(by_detector[DETECTORS[0]], method, d, "HOTA") for d in DATASETS]
+        test = [scores.get((method, d), {}).get("HOTA") for d in DATASETS]
+        transfer = [mean([value(by_detector[det], method, d, "HOTA") for d in DATASETS])
+                    for det in TRANSFER_DETECTORS]
+        numeric.append([*val, mean(val), *test, mean(test), *transfer])
+    kinds = ["val"] * (len(DATASETS) + 1) + ["test"] * (len(DATASETS) + 1) + ["val"] * len(TRANSFER_DETECTORS)
+    columns = []
+    for c, kind in enumerate(kinds):
+        values = [row[c] for row in numeric[1:]]           # ours only; published is a reference
+        texts = ["-" if v is None else (f"{v:.1f}" if kind == "test" and v == round(v, 1) else f"{v:.2f}")
+                 for v in values]
+        columns.append(bold_extreme(values, texts, lowest=False))
+    published = ["-" if v is None else f"{v:.1f}" for v in numeric[0]]
+    rows = [[names[0], *published]] + [[name, *(col[i] for col in columns)]
+                                       for i, name in enumerate(names[1:])]
+
+    rng = np.random.default_rng(0)
+    learned = "method_3_paper_hybrid_q7_ocsort_r_noassoc"
+    paired = []
+    for constant in list(PAPER_TRACKING_ROWS)[:2]:
+        diffs = []
+        for d in DATASETS:
+            a, b = per_sequence(learned, d), per_sequence(constant, d)
+            diffs += [a[s]["HOTA"] - b[s]["HOTA"] for s in sorted(set(a) & set(b))]
+        if diffs:
+            r = compare(np.array(diffs), rng)
+            paired.append(f"{r['mean_diff']:+.2f} [{r['ci_low']:+.2f}, {r['ci_high']:+.2f}] vs the "
+                          f"{PAPER_TRACKING_ROWS[constant].replace('Constant', 'constant')} (Wilcoxon p = {r['p_value']:.3f}, "
+                          f"{r['wins']}/{r['n']} sequences better)")
+    note = ("HOTA with plain OC-SORT association (no learned association scorer). Val: combined over the "
+            f"val sequences, {DETECTORS[0]} detections; test: evaluation servers, linear interpolation of "
+            "gaps < 20 frames, settings fixed on val. Lost-box enlargement only on DanceTrack and SportsMOT. "
+            f"Last columns: val mean over the four datasets with the unseen {' and '.join(TRANSFER_DETECTORS)}. "
+            "Paired per-sequence val HOTA of the learned model: " + "; ".join(paired) + ". "
+            "OC-SORT (published) uses its own detections.")
+    return render_text("Tracking accuracy (HOTA)", "tab:paper_tracking", header, rows, note)
+
+
+def paper_consumer_table(_metrics):
+    """Table 3: uncertainty consumers and their controls, without the scorer."""
+    rng = np.random.default_rng(0)
+    header = ["Noise model", "Use of the uncertainty"] + \
+             [f"{d} {c}" for d in CONSUMER_DATASETS for c in ("HOTA", "ΔHOTA [95% CI]")]
+    rows = []
+    for base, variants in PAPER_CONSUMER_ROWS.items():
+        reference = f"{base}_noassoc"
+        for suffix, label in variants:
+            method = f"{base}{suffix}_noassoc"
+            cells = []
+            for d in CONSUMER_DATASETS:
+                md_cells, _ = consumer_cells(reference, method, d, {}, rng)
+                cells += [md_cells[0], md_cells[1] or ""]
+            name = PAPER_CALIBRATION_ROWS[base] if suffix == "" else ""
+            rows.append([name, label, *cells])
+    note = ("Val split, plain OC-SORT association. HOTA: mean over sequences; ΔHOTA: mean paired "
+            "per-sequence difference to the same noise model as is, 95% bootstrap CI, * Wilcoxon p < 0.05. "
+            "Enlargement: IoU of lost tracks (missed >= 1 frame) against a predicted box grown by k predicted "
+            "std per side, capped at 0.5 box; the fixed rows grow it by a constant fraction of the box instead.")
+    return render_text("Using the predicted uncertainty in the tracker", "tab:paper_consumers",
+                       header, rows, note.replace(">=", "≥"))
+
+
 def main() -> None:
     metrics = load_metrics()
     out_dir = RESULTS_ROOT / "tables"
     out_dir.mkdir(exist_ok=True)
     all_md = []
-    for name, build in (("main", main_table), ("qr_ablation", ablation_table),
+    for name, build in (("paper_1_calibration", paper_calibration_table),
+                        ("paper_2_tracking", paper_tracking_table),
+                        ("paper_3_consumers", paper_consumer_table),
+                        ("main", main_table), ("qr_ablation", ablation_table),
                         ("r_scale", r_scale_table), ("calibration", calibration_table),
-                        ("consumers", consumer_table)):
+                        ("consumers", consumer_table), ("test", test_table),
+                        ("transfer", transfer_table)):
         md, tex = build(metrics)
         (out_dir / f"{name}.md").write_text(md, encoding="utf-8")
         (out_dir / f"{name}.tex").write_text(tex, encoding="utf-8")

@@ -198,6 +198,60 @@ CONSUMER_METHODS["method_3_paper_hybrid_q7_ocsort_r_lrassoc_logdet"] = [
 METHODS.update(CONSUMER_METHODS)
 METHOD_DATASETS = {method: CONSUMER_DATASETS for method in CONSUMER_METHODS}
 
+# Detector transfer: the paper's four main configurations again with detectors that
+# no noise model (learned or fitted constant) saw in training.  Both the learned
+# checkpoint and the pooled constant (fitted on YOLOXx-ft) are used unchanged; every
+# method keeps the same default detection thresholds.  YOLOXx-r is not held out (it
+# was in the learned models' training data), so it is not used here.
+TRANSFER_DETECTORS = ("YOLO11x", "YOLOXs")
+TRANSFER_METHODS = (
+    "method_3_fixed_kf_ocsort_r",
+    "method_3_fixed_kf_calibrated_pooled",
+    "method_3_paper_hybrid_q7_ocsort_r",
+    "method_3_paper_hybrid_q7_ocsort_r_boxexp1_lost",   # DanceTrack/SportsMOT, as on val
+)
+METHOD_DETECTORS = {method: (*DETECTORS, *TRANSFER_DETECTORS) for method in TRANSFER_METHODS}
+
+# Association-scorer ablation: the learned association scorer (METHOD_3_ARGS) takes the
+# KF position/scale std as two of its 14 inputs and was trained on candidates exported
+# with an earlier learned motion model, so it could favour one noise model's
+# uncertainties.  "_noassoc" drops the scorer (plain OC-SORT association cost) and
+# keeps everything else, to check that the noise-model ranking does not depend on it.
+SCORER_FLAGS = {"--use_learned_association": 0, "--association_weights_path": 1,
+                "--association_cost_weight": 1}   # flag -> number of values it takes
+
+
+def without_scorer(args: list[str]) -> list[str]:
+    out, skip = [], 0
+    for arg in args:
+        if skip:
+            skip -= 1
+        elif arg in SCORER_FLAGS:
+            skip = SCORER_FLAGS[arg]
+        else:
+            out.append(arg)
+    return out
+
+
+NOASSOC_METHODS = {f"{method}_noassoc": without_scorer(METHODS[method]) for method in TRANSFER_METHODS}
+METHODS.update(NOASSOC_METHODS)
+METHOD_DATASETS.update({f"{method}_noassoc": METHOD_DATASETS[method]
+                        for method in TRANSFER_METHODS if method in METHOD_DATASETS})
+# The scorer turned out to penalise the learned noise model (val), so the transfer
+# detectors are also run without it.
+METHOD_DETECTORS.update({f"{method}_noassoc": METHOD_DETECTORS[method] for method in TRANSFER_METHODS})
+# The paper's pipeline is the scorer-free one, so its consumer table needs the
+# consumers and their controls without the scorer too (DanceTrack/SportsMOT).
+NOASSOC_CONSUMERS = (
+    "method_3_fixed_kf_calibrated_pooled_boxexp1_lost",
+    "method_3_paper_hybrid_q7_ocsort_r_boxfix025_lost",
+    "method_3_paper_hybrid_q7_ocsort_r_boxfix050_lost",
+    "method_3_paper_hybrid_q7_ocsort_r_unc050",
+    "method_3_fixed_kf_calibrated_pooled_unc050",
+)
+METHODS.update({f"{method}_noassoc": without_scorer(METHODS[method]) for method in NOASSOC_CONSUMERS})
+METHOD_DATASETS.update({f"{method}_noassoc": CONSUMER_DATASETS for method in NOASSOC_CONSUMERS})
+
 SUMMARY_FIELDS = [
     "method", "dataset", "split", "detector", "tracker_name", "exit_code",
     "aggregate_fps", "tracking_time_seconds", "total_frames",
@@ -286,6 +340,11 @@ def backfill_existing_records() -> list[dict]:
 
 
 def main() -> None:
+    import argparse
+    parser = argparse.ArgumentParser(description="Run the val benchmark matrix (completed runs are skipped).")
+    parser.add_argument("--detectors", nargs="*", default=None, metavar="DETECTOR",
+                        help="only run these detectors, e.g. --detectors YOLO11x YOLOXs")
+    only_detectors = parser.parse_args().detectors
     RESULTS_ROOT.mkdir(parents=True, exist_ok=True)
     runs = backfill_existing_records()
     completed_keys = {
@@ -295,7 +354,9 @@ def main() -> None:
     }
     for method, method_args in METHODS.items():
         for dataset in METHOD_DATASETS.get(method, DATASETS):
-            for detector in DETECTORS:
+            for detector in METHOD_DETECTORS.get(method, DETECTORS):
+                if only_detectors and detector not in only_detectors:
+                    continue
                 if (method, dataset, detector) in completed_keys:
                     print(f"skipping completed {method}_{dataset.lower()}_{detector.lower()}", flush=True)
                     continue

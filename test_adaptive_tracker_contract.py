@@ -123,6 +123,65 @@ class AdaptiveTrackerContractTest(unittest.TestCase):
         self.assertEqual(unmatched_tracks, [])
         self.assertEqual(unmatched_detections, [1])
 
+    def _motion_tracker(self, require_iou=False):
+        tracker = OCSORTTracker({
+            'motion': {'enabled': False},
+            'motion_association': True,
+            'motion_association_min_observations': 2,
+            'motion_association_require_iou': require_iou,
+        })
+        tracker.init_track(np.array([0.0, 0.0, 20.0, 20.0]), 0.9)
+        tracker.init_track(np.array([50.0, 0.0, 70.0, 20.0]), 0.9)
+        for track, count in zip(tracker.tracks, (5, 1)):  # mature, young
+            track._observation_count_cache = (len(track.history.update), count)
+        return tracker
+
+    def test_motion_association_ranks_mature_tracks_by_distance_inside_the_gate(self):
+        tracker = self._motion_tracker()
+        detections = np.array([
+            [0.0, 0.0, 20.0, 20.0],    # perfect IoU with track 0, outside its gate
+            [200.0, 0.0, 220.0, 20.0],  # no overlap, inside track 0's gate
+            [50.0, 0.0, 70.0, 20.0],   # young track 1 matches by IoU
+        ])
+        distances = np.array([
+            [50.0, 2.0, 80.0],
+            [np.nan, np.nan, np.nan],
+        ])
+        with patch.object(tracker, '_mahalanobis_distances', return_value=distances) as call:
+            matches, _, unmatched = tracker.associate(
+                tracker.tracks, detections, np.full(3, 0.9), iou_threshold=0.3, phase=1,
+            )
+        # Distances are requested for every detection of the mature row only.
+        np.testing.assert_array_equal(
+            call.call_args.args[3], [[True, True, True], [False, False, False]]
+        )
+        self.assertEqual(sorted(matches), [[0, 1], [1, 2]])
+        self.assertEqual(list(unmatched), [0])
+
+    def test_motion_association_leaves_a_mature_track_without_gated_candidates_unmatched(self):
+        for require_iou in (False, True):
+            tracker = self._motion_tracker(require_iou)
+            detections = np.array([[0.0, 0.0, 20.0, 20.0]])
+            with patch.object(tracker, '_mahalanobis_distances',
+                              return_value=np.array([[50.0]])):
+                matches, unmatched_tracks, _ = tracker.associate(
+                    tracker.tracks[:1], detections, np.array([0.9]),
+                    iou_threshold=0.3, phase=1,
+                )
+            self.assertEqual(matches, [])
+            self.assertEqual(list(unmatched_tracks), [0])
+
+    def test_association_gap_scales_divide_distances_by_the_gap_bucket_scale(self):
+        tracker = OCSORTTracker({
+            'motion': {'enabled': False},
+            'association_gap_scales': [(1, 0.5), (3, 2.0), (None, 4.0)],
+        })
+        tracks = [SimpleNamespace(age=age) for age in (1, 3, 20)]
+        scaled = tracker._recalibrate_distances(tracks, np.full((3, 2), 8.0))
+        np.testing.assert_allclose(scaled, [[16.0, 16.0], [4.0, 4.0], [2.0, 2.0]])
+        tracker.config.association_gap_scales = None
+        np.testing.assert_allclose(tracker._recalibrate_distances(tracks, np.ones((3, 1))), 1.0)
+
     def test_mahalanobis_cost_does_not_enable_the_hard_gate(self):
         tracker = OCSORTTracker({
             'motion': {'enabled': False},

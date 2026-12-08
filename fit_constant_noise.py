@@ -36,7 +36,8 @@ import numpy as np
 import torch
 from scipy.optimize import linear_sum_assignment
 
-from analyze_calibration import DATASETS_DIR, iou, load_ground_truth, sequences
+import analyze_calibration
+from analyze_calibration import iou, load_ground_truth, sequences
 from run_benchmark_matrix import DATASETS, DETECTORS, ROOT
 
 
@@ -211,8 +212,14 @@ def main() -> None:
                         help="fit ONE Q/R to all --datasets (equal weight per dataset), the "
                              "counterpart of a single learned model; written under every dataset key")
     parser.add_argument("--output", default=None)
+    parser.add_argument("--datasets_dir", default=None,
+                        help="root with <Dataset>/<split>/<seq>/gt (default: analyze_calibration.DATASETS_DIR); "
+                             "e.g. C:/Projects/.Splits-v2/noise-model to fit on the v2 noise-model train frames")
     args = parser.parse_args()
     torch.set_default_dtype(torch.float64)
+    if args.datasets_dir:
+        # sequences() / load_ground_truth() read this module global at call time.
+        analyze_calibration.DATASETS_DIR = Path(args.datasets_dir)
 
     name = "calibrated_noise_pooled" if args.pooled else "calibrated_noise"
     output = Path(args.output or ROOT / "configs" / f"{name}_{args.detector.lower()}.json")

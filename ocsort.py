@@ -45,6 +45,24 @@ class OCSORTTrackerConfig(BaseModel):
     # the 95% chi-square quantile for a 4-D SORT measurement.
     mahalanobis_cost_reference : float = Field(default=9.4877, gt=0)
     mahalanobis_gate_threshold : float = Field(default=9.4877, gt=0)
+    # Motion-driven association (DeepSORT without appearance): tracks with at
+    # least ``motion_association_min_observations`` real updates are ranked by
+    # d^2 / mahalanobis_gate_threshold alone (in [0, 1] inside the gate) and may
+    # match only inside that chi-square gate, with no fallback.  Younger tracks,
+    # whose covariance is still the initial one, keep the normal IoU/direction cost,
+    # as DeepSORT does for tentative tracks.  With require_iou the IoU threshold of
+    # the phase still applies to mature tracks too; without it the gate alone decides.
+    # Use with masked assignment (no legacy_post_assignment_iou_gate).
+    motion_association : bool = False
+    motion_association_min_observations : int = Field(default=3, ge=1)
+    motion_association_require_iou : bool = False
+    # Post-hoc coverage recalibration of the association covariance: rows
+    # [max_gap, scale] sorted by max_gap (the last may have max_gap None = no
+    # limit).  A track missed for g frames (track.age = g at association) uses the
+    # first row with g <= max_gap and S -> scale * S, i.e. d^2 -> d^2 / scale, in
+    # the Mahalanobis cost, gate and motion association.  The Kalman filter itself
+    # is unchanged.  Fitted by fit_association_calibration.py.
+    association_gap_scales : list[tuple[int | None, float]] | None = None
     # Optional learned geometric association residual. The scorer is trained
     # listwise, so inference converts logits to a per-track softmax and centers
     # each candidate probability around the uniform row probability. It is
@@ -1062,6 +1080,7 @@ class OCSORTTracker:
                 mahalanobis_distances = self._mahalanobis_distances(
                     tracks, detections, scores, iou_valid_pairs
                 )
+            mahalanobis_distances = self._recalibrate_distances(tracks, mahalanobis_distances)
             if use_mahalanobis_gate:
                 valid_mahalanobis_pairs = iou_valid_pairs & (
                     mahalanobis_distances <= self.config.mahalanobis_gate_threshold
@@ -1102,6 +1121,11 @@ class OCSORTTracker:
                 )
                 cost += self.config.mahalanobis_cost_coefficient * mahalanobis_cost
 
+        if self.config.motion_association:
+            iou_valid_pairs = iou_valid_pairs.copy()
+            self._apply_motion_association(
+                tracks, detections, scores, detection_indices, cost, iou_valid_pairs
+            )
         invalid_pairs = ~iou_valid_pairs
         invalid_pairs |= invalid_mahalanobis_pairs
         # Historical OC-SORT ran assignment on the raw cost matrix and only
@@ -1222,6 +1246,46 @@ class OCSORTTracker:
         )
         return matched_tracks, unmatched_tracks, unmatched_detections
     
+    def _gap_scale(self, gap: int) -> float:
+        for max_gap, scale in self.config.association_gap_scales:
+            if max_gap is None or gap <= max_gap:
+                return float(scale)
+        return float(self.config.association_gap_scales[-1][1])
+
+    def _recalibrate_distances(self, tracks, distances: np.ndarray) -> np.ndarray:
+        """d^2 / scale(gap) per track row (association_gap_scales; identity if unset)."""
+        if not self.config.association_gap_scales:
+            return distances
+        scales = np.array([self._gap_scale(int(track.age)) for track in tracks])
+        return distances / scales[:, None]
+
+    def _apply_motion_association(
+        self, tracks, detections, scores, detection_indices, cost, valid_pairs
+    ) -> None:
+        """Replace cost and validity of mature rows in place (motion_association)."""
+        rows = np.flatnonzero([
+            track.observation_count >= self.config.motion_association_min_observations
+            for track in tracks
+        ])
+        if not len(rows):
+            return
+        candidates = np.zeros_like(valid_pairs)
+        candidates[rows] = (
+            valid_pairs[rows] if self.config.motion_association_require_iou else True
+        )
+        if self._use_learned_candidate_r:
+            distances, _ = self._learned_r_mahalanobis(
+                tracks, detections, scores, candidates, detection_indices
+            )
+        else:
+            distances = self._mahalanobis_distances(tracks, detections, scores, candidates)
+        distances = self._recalibrate_distances(tracks, distances)
+        distances = np.where(candidates & np.isfinite(distances), distances, np.inf)
+        valid_pairs[rows] = distances[rows] <= self.config.mahalanobis_gate_threshold
+        cost[rows] = np.clip(
+            distances[rows] / self.config.mahalanobis_gate_threshold, 0.0, 1.0
+        )
+
     @property
     def _use_learned_candidate_r(self) -> bool:
         return bool(

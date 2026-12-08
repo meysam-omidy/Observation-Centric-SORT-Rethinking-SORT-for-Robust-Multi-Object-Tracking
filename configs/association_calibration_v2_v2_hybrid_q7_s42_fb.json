@@ -1,0 +1,182 @@
+{
+ "_pooled": {
+  "gap_scales": [
+   {
+    "max_gap": 1,
+    "scale": 0.6186954183600114,
+    "samples": 179354,
+    "q95_d2": 5.870014485697744,
+    "coverage_before": 0.9688270125004181,
+    "source": "own"
+   },
+   {
+    "max_gap": 3,
+    "scale": 4.16220000302918,
+    "samples": 1575,
+    "q95_d2": 39.48982582563056,
+    "coverage_before": 0.7219047619047619,
+    "source": "own"
+   },
+   {
+    "max_gap": 10,
+    "scale": 4.24281341695704,
+    "samples": 1706,
+    "q95_d2": 40.25466405370798,
+    "coverage_before": 0.660609613130129,
+    "source": "own"
+   },
+   {
+    "max_gap": null,
+    "scale": 4.099070012851374,
+    "samples": 1456,
+    "q95_d2": 38.890865584728886,
+    "coverage_before": 0.7383241758241759,
+    "source": "own"
+   }
+  ]
+ },
+ "MOT17": {
+  "gap_scales": [
+   {
+    "max_gap": 1,
+    "scale": 0.3241883102351127,
+    "samples": 6445,
+    "q95_d2": 3.0758108444026955,
+    "coverage_before": 0.9812257564003103,
+    "source": "own"
+   },
+   {
+    "max_gap": 3,
+    "scale": 4.16220000302918,
+    "samples": 33,
+    "q95_d2": null,
+    "coverage_before": null,
+    "source": "pooled"
+   },
+   {
+    "max_gap": 10,
+    "scale": 4.24281341695704,
+    "samples": 53,
+    "q95_d2": null,
+    "coverage_before": null,
+    "source": "pooled"
+   },
+   {
+    "max_gap": null,
+    "scale": 4.099070012851374,
+    "samples": 41,
+    "q95_d2": null,
+    "coverage_before": null,
+    "source": "pooled"
+   }
+  ]
+ },
+ "MOT20": {
+  "gap_scales": [
+   {
+    "max_gap": 1,
+    "scale": 0.3626584688238661,
+    "samples": 56117,
+    "q95_d2": 3.4408052850947874,
+    "coverage_before": 0.9793645419391628,
+    "source": "own"
+   },
+   {
+    "max_gap": 3,
+    "scale": 2.4890797548551093,
+    "samples": 581,
+    "q95_d2": 23.61571426500294,
+    "coverage_before": 0.8485370051635112,
+    "source": "own"
+   },
+   {
+    "max_gap": 10,
+    "scale": 4.62667228424272,
+    "samples": 415,
+    "q95_d2": 43.89661297488025,
+    "coverage_before": 0.7373493975903614,
+    "source": "own"
+   },
+   {
+    "max_gap": null,
+    "scale": 7.203014320610142,
+    "samples": 307,
+    "q95_d2": 68.34024812200332,
+    "coverage_before": 0.7328990228013029,
+    "source": "own"
+   }
+  ]
+ },
+ "DanceTrack": {
+  "gap_scales": [
+   {
+    "max_gap": 1,
+    "scale": 0.6608950853801037,
+    "samples": 67252,
+    "q95_d2": 6.27039349182677,
+    "coverage_before": 0.9700529352286921,
+    "source": "own"
+   },
+   {
+    "max_gap": 3,
+    "scale": 3.4858985643186085,
+    "samples": 612,
+    "q95_d2": 33.0732610279594,
+    "coverage_before": 0.7075163398692811,
+    "source": "own"
+   },
+   {
+    "max_gap": 10,
+    "scale": 3.590048065492877,
+    "samples": 744,
+    "q95_d2": 34.061403274416776,
+    "coverage_before": 0.6747311827956989,
+    "source": "own"
+   },
+   {
+    "max_gap": null,
+    "scale": 3.326118177981232,
+    "samples": 585,
+    "q95_d2": 31.55730801699816,
+    "coverage_before": 0.7760683760683761,
+    "source": "own"
+   }
+  ]
+ },
+ "SportsMOT": {
+  "gap_scales": [
+   {
+    "max_gap": 1,
+    "scale": 0.9112901316691409,
+    "samples": 49540,
+    "q95_d2": 8.646073843169429,
+    "coverage_before": 0.953613241824788,
+    "source": "own"
+   },
+   {
+    "max_gap": 3,
+    "scale": 5.712754949190098,
+    "samples": 349,
+    "q95_d2": 54.20107101144614,
+    "coverage_before": 0.5186246418338109,
+    "source": "own"
+   },
+   {
+    "max_gap": 10,
+    "scale": 4.465984854342061,
+    "samples": 494,
+    "q95_d2": 42.37205418036602,
+    "coverage_before": 0.5789473684210527,
+    "source": "own"
+   },
+   {
+    "max_gap": null,
+    "scale": 5.331552852992589,
+    "samples": 523,
+    "q95_d2": 50.58432881447119,
+    "coverage_before": 0.7093690248565966,
+    "source": "own"
+   }
+  ]
+ }
+}

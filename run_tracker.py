@@ -111,6 +111,10 @@ def tracker_config(
         'use_mahalanobis_gate': args.use_mahalanobis_gate,
         'mahalanobis_cost_coefficient': args.mahalanobis_cost_coefficient,
         'mahalanobis_gate_threshold': args.mahalanobis_gate_threshold,
+        'motion_association': getattr(args, 'motion_association', False),
+        'motion_association_min_observations': getattr(args, 'motion_association_min_observations', 3),
+        'motion_association_require_iou': getattr(args, 'motion_association_require_iou', False),
+        'association_gap_scales': association_gap_scales(args),
         'use_learned_association': getattr(args, 'use_learned_association', False),
         'association_weights_path': getattr(args, 'association_weights_path', None),
         'association_device': getattr(args, 'association_device', None),
@@ -163,6 +167,18 @@ def calibrated_noise(args) -> dict:
     if args.dataset not in fitted:
         raise KeyError(f'{path} has no calibrated noise for {args.dataset}')
     return {'calibrated_q': fitted[args.dataset]['Q'], 'calibrated_r': fitted[args.dataset]['R']}
+
+
+def association_gap_scales(args):
+    """[max_gap, scale] rows of --dataset from a fit_association_calibration.py JSON file."""
+    path = getattr(args, 'association_calibration_path', None)
+    if not path:
+        return None
+    with open(path, encoding='utf-8') as file:
+        fitted = json.load(file)
+    if args.dataset not in fitted:
+        raise KeyError(f'{path} has no association calibration for {args.dataset}')
+    return [(row['max_gap'], row['scale']) for row in fitted[args.dataset]['gap_scales']]
 
 
 def detection_file_path(args, seq: str) -> str:
@@ -356,7 +372,7 @@ def main(args) -> None:
         )
 
 
-if __name__ == '__main__':
+def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description='Run OC-SORT with the adaptive Kalman Q/R motion model')
 
     p.add_argument('--config', type=str, default=None,
@@ -413,6 +429,16 @@ if __name__ == '__main__':
                    help='weight of squared Mahalanobis distance normalized by the fixed 4-D 95%% reference')
     p.add_argument('--mahalanobis_gate_threshold', type=float, default=9.4877,
                    help='maximum squared Mahalanobis distance when --use_mahalanobis_gate is enabled')
+    p.add_argument('--motion_association', action='store_true', default=False,
+                   help='DeepSORT-style motion association: tracks with enough updates are ranked by '
+                        'Mahalanobis distance alone inside the chi-square gate; younger ones keep IoU')
+    p.add_argument('--motion_association_min_observations', type=int, default=3,
+                   help='real updates a track needs before --motion_association applies to it')
+    p.add_argument('--association_calibration_path', type=str, default=None,
+                   help='JSON from fit_association_calibration.py: per-dataset, per-gap scale of the '
+                        'association covariance (Mahalanobis cost, gate, motion association)')
+    p.add_argument('--motion_association_require_iou', action='store_true', default=False,
+                   help='with --motion_association, keep the IoU threshold for mature tracks as well')
     p.add_argument('--use_learned_association', action='store_true', default=False,
                    help='add a trained no-ReID association residual to valid OC-SORT candidate costs')
     p.add_argument('--association_weights_path', type=str, default=None,
@@ -539,13 +565,24 @@ if __name__ == '__main__':
         help='adaptive_kalman only; None = read from checkpoint (falls back to 30.0)',
     )
 
-    load_config_defaults(p)
-    args = p.parse_args()
+    return p
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse run_tracker arguments (argv=None: the command line)."""
+    p = build_parser()
+    load_config_defaults(p, argv)
+    args = p.parse_args(argv)
     if args.sequence_workers < 1:
         p.error('--sequence_workers must be at least 1')
     if args.reupdate_type == 'none':
         args.reupdate_type = None
     if args.log_path == 'none':
         args.log_path = None
+    return args
+
+
+if __name__ == '__main__':
+    args = parse_args()
     print(args)
     main(args)

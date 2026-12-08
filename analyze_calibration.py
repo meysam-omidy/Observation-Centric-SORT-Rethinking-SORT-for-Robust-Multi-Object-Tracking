@@ -28,7 +28,22 @@ Reported per method and dataset:
 All statistics are quantile based because a few area innovations are orders of
 magnitude larger than their predicted variance and would dominate any mean.
 
+Paired significance: per val sequence, the same statistics on that sequence's
+common updates (median NLL, ECE, |cov95 - 0.95|), compared between the learned
+hybrid and each other method with a paired bootstrap CI of the mean difference and
+a Wilcoxon signed-rank test, per dataset and pooled over datasets.  Sequences with
+fewer than MIN_SEQUENCE_UPDATES common updates are skipped.
+
+--detector runs/analyses another detector's detections (default YOLOXx-ft, the
+one every noise model was fitted or trained on).  Other detectors use tracker
+names calib_<method>_<dataset>_<detector> and write to calibration/<detector>/.
+The noise models are used unchanged.
+
 Results go to benchmark_results/method_grid_20261111/calibration/.
+
+--v2 analyses the v2 protocol instead (run_v2_matrix.py): YOLOXx-r detections on
+the v2 val split, the v2 methods with their frozen detection thresholds, reference
+v2_hybrid_q7_s42, results in benchmark_results/v2_val/calibration/.
 """
 
 from __future__ import annotations
@@ -41,7 +56,7 @@ from collections import Counter
 from pathlib import Path
 
 import numpy as np
-from scipy.stats import chi2
+from scipy.stats import chi2, wilcoxon
 
 from run_benchmark_matrix import DATASETS, DETECTORS, METHODS, RESULTS_ROOT, ROOT
 
@@ -62,6 +77,18 @@ OUT_DIR = RESULTS_ROOT / "calibration"
 MEASUREMENT_DIM = 4
 ECE_LEVELS = np.linspace(0.1, 0.9, 9)
 MIN_IOU = 0.5
+REFERENCE_METHOD = "method_3_paper_hybrid_q7_ocsort_r"
+TRANSFER_CALIBRATION_METHODS = (
+    "method_3_fixed_kf_ocsort_r",
+    "method_3_fixed_kf_calibrated",
+    "method_3_fixed_kf_calibrated_pooled",
+    "method_3_paper_hybrid_q7_ocsort_r",
+)
+MIN_SEQUENCE_UPDATES = 50
+EXTRA_TRACK_ARGS: list[str] = []   # set by --v2
+V2 = False
+PAIRED_METRICS = ("nll", "ece", "cov95_error")   # all lower is better
+BOOTSTRAP_SAMPLES = 10000
 METRIC_FIELDS = [
     "method", "dataset", "updates", "correct_share", "common_updates", "ece",
     "cov68", "cov95", "median_nis", "nll",
@@ -70,31 +97,40 @@ METRIC_FIELDS = [
 ]
 
 
-def tracker_name(method: str, dataset: str) -> str:
-    return f"calib_{method}_{dataset.lower()}"
+def tracker_name(method: str, dataset: str, detector: str = DETECTORS[0]) -> str:
+    suffix = "" if detector == DETECTORS[0] else f"_{detector.lower()}"
+    return f"calib_{method}_{dataset.lower()}{suffix}"
+
+
+def out_dir(detector: str) -> Path:
+    if V2:
+        return OUT_DIR
+    return OUT_DIR if detector == DETECTORS[0] else OUT_DIR / detector.lower()
 
 
 def sequences(dataset: str, split: str) -> list[str]:
     return sorted(seq.name for seq in (DATASETS_DIR / dataset / split).iterdir() if seq.is_dir())
 
 
-def innovation_path(method: str, dataset: str, seq: str) -> Path:
-    return ROOT / "outputs" / tracker_name(method, dataset) / "innovations" / f"{seq}.npz"
+def innovation_path(method: str, dataset: str, seq: str, detector: str = DETECTORS[0]) -> Path:
+    return ROOT / "outputs" / tracker_name(method, dataset, detector) / "innovations" / f"{seq}.npz"
 
 
-def track(method: str, dataset: str, split: str) -> None:
-    if all(innovation_path(method, dataset, seq).exists() for seq in sequences(dataset, split)):
-        print(f"skipping {tracker_name(method, dataset)}: records complete", flush=True)
+def track(method: str, dataset: str, split: str, detector: str = DETECTORS[0]) -> None:
+    name = tracker_name(method, dataset, detector)
+    if all(innovation_path(method, dataset, seq, detector).exists() for seq in sequences(dataset, split)):
+        print(f"skipping {name}: records complete", flush=True)
         return
     command = [
         sys.executable, "run_tracker.py",
         "--dataset", dataset, "--split", split,
-        "--detector_name", DETECTORS[0],
-        "--tracker_name", tracker_name(method, dataset),
+        "--detector_name", detector,
+        "--tracker_name", name,
+        *EXTRA_TRACK_ARGS,
         *METHODS[method],
         "--record_innovations",
     ]
-    print(f"\ntracking {tracker_name(method, dataset)}", flush=True)
+    print(f"\ntracking {name}", flush=True)
     subprocess.run(command, cwd=ROOT, check=True)
 
 
@@ -151,11 +187,12 @@ def correct_updates(records: dict[str, np.ndarray], gt: dict) -> tuple[np.ndarra
     return correct, gt_ids
 
 
-def load_updates(method: str, dataset: str, split: str) -> tuple[dict[str, np.ndarray], int]:
+def load_updates(method: str, dataset: str, split: str,
+                 detector: str = DETECTORS[0]) -> tuple[dict[str, np.ndarray], int]:
     """Correctly associated updates of all sequences plus the total update count."""
     parts, total = [], 0
     for seq in sequences(dataset, split):
-        path = innovation_path(method, dataset, seq)
+        path = innovation_path(method, dataset, seq, detector)
         if not path.exists():
             raise FileNotFoundError(f"{path} missing; run with --track first")
         with np.load(path) as data:
@@ -166,6 +203,7 @@ def load_updates(method: str, dataset: str, split: str) -> tuple[dict[str, np.nd
         correct, gt_ids = correct_updates(records, load_ground_truth(dataset, split, seq))
         part = {key: value[correct] for key, value in records.items()}
         part["key"] = np.array([f"{seq}/{int(f)}/{g}" for f, g in zip(part["frame"], gt_ids[correct])])
+        part["sequence"] = np.full(len(part["key"]), seq)
         parts.append(part)
     if not parts:
         return {}, total
@@ -206,22 +244,71 @@ def calibration_metrics(updates: dict[str, np.ndarray]) -> dict[str, float]:
     }
 
 
-def analyse(dataset: str, split: str, methods: list[str]) -> list[dict]:
-    loaded = {method: load_updates(method, dataset, split) for method in methods}
+def analyse(dataset: str, split: str, methods: list[str],
+            detector: str = DETECTORS[0]) -> tuple[list[dict], dict[str, dict[str, dict[str, float]]]]:
+    """Per-method rows on the common updates, and per-sequence paired statistics
+    (method -> sequence -> metric)."""
+    loaded = {method: load_updates(method, dataset, split, detector) for method in methods}
     common = set.intersection(*(set(updates["key"]) for updates, _ in loaded.values() if updates))
-    rows = []
+    common_array = np.array(sorted(common))
+    rows, per_sequence = [], {}
     for method, (updates, total) in loaded.items():
         if not updates:
             continue
-        in_common = np.isin(updates["key"], list(common))
+        in_common = np.isin(updates["key"], common_array)
+        shared = {key: value[in_common] for key, value in updates.items()}
         rows.append({
             "method": method,
             "dataset": dataset,
             "updates": total,
             "correct_share": len(updates["key"]) / total,
             "common_updates": int(in_common.sum()),
-            **calibration_metrics({key: value[in_common] for key, value in updates.items()}),
+            **calibration_metrics(shared),
         })
+        per_sequence[method] = {}
+        for seq in np.unique(shared["sequence"]):
+            rows_of_seq = shared["sequence"] == seq
+            if rows_of_seq.sum() < MIN_SEQUENCE_UPDATES:
+                continue
+            metrics = calibration_metrics({key: value[rows_of_seq] for key, value in shared.items()})
+            per_sequence[method][str(seq)] = {
+                "nll": metrics["nll"], "ece": metrics["ece"], "cov95_error": abs(metrics["cov95"] - 0.95)}
+    return rows, per_sequence
+
+
+def paired_comparison(differences: np.ndarray, rng: np.random.Generator) -> dict:
+    resampled = rng.choice(differences, size=(BOOTSTRAP_SAMPLES, len(differences))).mean(axis=1)
+    low, high = np.percentile(resampled, [2.5, 97.5])
+    p_value = (float(wilcoxon(differences).pvalue)
+               if len(differences) >= 6 and np.any(differences != 0) else None)
+    return {"n": len(differences), "mean_diff": float(differences.mean()),
+            "ci_low": float(low), "ci_high": float(high),
+            "wins": int((differences < 0).sum()), "p_value": p_value}
+
+
+def paired_tests(per_sequence_by_dataset: dict[str, dict], methods: list[str], seed: int = 0) -> list[dict]:
+    """REFERENCE_METHOD minus each other method, per dataset and pooled ("All").
+    Negative = the reference is better (every paired metric is lower-is-better);
+    wins = sequences where the reference is better."""
+    rng = np.random.default_rng(seed)
+    rows = []
+    for other in methods:
+        if other == REFERENCE_METHOD:
+            continue
+        for metric in PAIRED_METRICS:
+            pooled = []
+            for dataset, per_sequence in per_sequence_by_dataset.items():
+                reference, baseline = per_sequence.get(REFERENCE_METHOD, {}), per_sequence.get(other, {})
+                common = sorted(set(reference) & set(baseline))
+                if not common:
+                    continue
+                differences = np.array([reference[s][metric] - baseline[s][metric] for s in common])
+                pooled.append(differences)
+                rows.append({"baseline": other, "metric": metric, "dataset": dataset,
+                             **paired_comparison(differences, rng)})
+            if pooled:
+                rows.append({"baseline": other, "metric": metric, "dataset": "All",
+                             **paired_comparison(np.concatenate(pooled), rng)})
     return rows
 
 
@@ -233,9 +320,42 @@ def fmt(value) -> str:
     return f"{value:.3f}"
 
 
-def write_outputs(rows: list[dict]) -> None:
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
-    with (OUT_DIR / "calibration.csv").open("w", newline="", encoding="utf-8") as f:
+def write_paired(rows: list[dict], directory: Path) -> None:
+    if not rows:
+        return
+    with (directory / "calibration_paired.csv").open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+    reference_name = CALIBRATION_METHODS.get(REFERENCE_METHOD, REFERENCE_METHOD)
+    datasets = list(dict.fromkeys(row["dataset"] for row in rows))
+    lines = [f"# Paired per-sequence calibration: {reference_name} minus baseline", "",
+             "Mean difference [95% bootstrap CI], sequences where the learned model is better / n, "
+             "Wilcoxon p (* < 0.05).  Negative = learned model better (all metrics lower is better).", ""]
+    for metric in PAIRED_METRICS:
+        lines += [f"## {metric}", "", "| Baseline | " + " | ".join(datasets) + " |",
+                  "|---|" + "---|" * len(datasets)]
+        for baseline in dict.fromkeys(row["baseline"] for row in rows):
+            cells = {row["dataset"]: row for row in rows if row["baseline"] == baseline and row["metric"] == metric}
+            texts = []
+            for dataset in datasets:
+                row = cells.get(dataset)
+                if row is None:
+                    texts.append("-")
+                    continue
+                p = row["p_value"]
+                p_text = "" if p is None else f", p={p:.3f}{'*' if p < 0.05 else ''}"
+                texts.append(f"{row['mean_diff']:+.3g} [{row['ci_low']:+.3g}, {row['ci_high']:+.3g}] "
+                             f"{row['wins']}/{row['n']}{p_text}")
+            lines.append(f"| {CALIBRATION_METHODS.get(baseline, baseline)} | " + " | ".join(texts) + " |")
+        lines.append("")
+    (directory / "calibration_paired.md").write_text("\n".join(lines), encoding="utf-8")
+    print("\n".join(lines))
+
+
+def write_outputs(rows: list[dict], directory: Path = OUT_DIR) -> None:
+    directory.mkdir(parents=True, exist_ok=True)
+    with (directory / "calibration.csv").open("w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=METRIC_FIELDS)
         writer.writeheader()
         writer.writerows(rows)
@@ -257,20 +377,56 @@ def write_outputs(rows: list[dict]) -> None:
             lines.append(f"| {CALIBRATION_METHODS.get(row['method'], row['method'])} | "
                          + " | ".join(fmt(row[m]) for m in shown) + " |")
         lines.append("")
-    (OUT_DIR / "calibration.md").write_text("\n".join(lines), encoding="utf-8")
+    (directory / "calibration.md").write_text("\n".join(lines), encoding="utf-8")
     print("\n".join(lines))
-    print(f"Calibration written to {OUT_DIR}")
+    print(f"Calibration written to {directory}")
+
+
+def use_v2() -> None:
+    """Switch the module globals to the v2 protocol of run_v2_matrix.py."""
+    global V2, DATASETS_DIR, OUT_DIR, METHODS, CALIBRATION_METHODS, REFERENCE_METHOD, EXTRA_TRACK_ARGS
+    import run_v2_matrix as v2
+    V2 = True
+    DATASETS_DIR = v2.DATASETS_DIR
+    OUT_DIR = v2.RESULTS_ROOT / "calibration"
+    METHODS = dict(v2.MAIN_METHODS)
+    CALIBRATION_METHODS = {
+        "v2_ocsort": "Fixed KF (OC-SORT Q, R)",
+        "v2_fitted": "Fixed KF (Q, R fitted per dataset)",
+        "v2_fitted_pooled": "Fixed KF (one Q, R fitted on all datasets)",
+        "v2_thesis_proxy_s42": "Learned proxy (Q4)",
+        "v2_innovation_q7_s42": "Learned innovation, no labels (Q7)",
+        "v2_hybrid_q7_s42": "Learned hybrid (Q7, seed 42)",
+        "v2_hybrid_q7_s1": "Learned hybrid (Q7, seed 1)",
+        "v2_hybrid_q7_s2": "Learned hybrid (Q7, seed 2)",
+    }
+    REFERENCE_METHOD = "v2_hybrid_q7_s42"
+    EXTRA_TRACK_ARGS = ["--detections_dir", str(v2.DETECTIONS_DIR), "--datasets_dir", str(v2.DATASETS_DIR)]
 
 
 def main(args: argparse.Namespace) -> None:
+    if args.v2:
+        use_v2()
+        args.detector = "YOLOXx-r"
+    if args.methods and set(args.methods) - set(METHODS):
+        raise SystemExit(f"unknown methods: {sorted(set(args.methods) - set(METHODS))}")
+    methods = args.methods or list(
+        CALIBRATION_METHODS if V2 or args.detector == DETECTORS[0] else TRANSFER_CALIBRATION_METHODS)
     if args.track:
         for dataset in args.datasets:
-            for method in args.methods:
-                track(method, dataset, args.split)
-    rows = []
+            for method in methods:
+                if V2:
+                    import run_v2_matrix as v2
+                    METHODS[method] = v2.with_thresholds(v2.MAIN_METHODS[method], dataset)
+                track(method, dataset, args.split, args.detector)
+    rows, per_sequence_by_dataset = [], {}
     for dataset in args.datasets:
-        rows += analyse(dataset, args.split, args.methods)
-    write_outputs(rows)
+        dataset_rows, per_sequence_by_dataset[dataset] = analyse(dataset, args.split, methods, args.detector)
+        rows += dataset_rows
+    directory = out_dir(args.detector)
+    write_outputs(rows, directory)
+    if REFERENCE_METHOD in methods:
+        write_paired(paired_tests(per_sequence_by_dataset, methods), directory)
 
 
 if __name__ == "__main__":
@@ -278,7 +434,11 @@ if __name__ == "__main__":
     parser.add_argument("--track", action="store_true",
                         help="first run the tracker with --record_innovations where records are missing")
     parser.add_argument("--datasets", nargs="+", default=list(DATASETS), choices=list(DATASETS))
-    parser.add_argument("--methods", nargs="+", default=list(CALIBRATION_METHODS),
-                        choices=sorted(METHODS))
+    parser.add_argument("--methods", nargs="+", default=None,
+                        help="default: all CALIBRATION_METHODS for the training detector, "
+                             "TRANSFER_CALIBRATION_METHODS for any other detector")
     parser.add_argument("--split", default="val")
+    parser.add_argument("--detector", default=DETECTORS[0],
+                        help="detections to use, e.g. YOLO11x or YOLOXs (default: %(default)s)")
+    parser.add_argument("--v2", action="store_true", help="v2 protocol (see run_v2_matrix.py)")
     main(parser.parse_args())

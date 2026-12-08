@@ -9,6 +9,7 @@ MOT17 (3 val sequences) and MOT20 (2) are too small for any test; their rows
 are reported for completeness and their p-values left empty.
 
 Writes <RESULTS_ROOT>/tables/significance.{md,csv}.
+--v2 compares the v2 methods (run_v2_matrix.py, YOLOXx-r detections) instead.
 """
 
 from __future__ import annotations
@@ -37,8 +38,23 @@ MIN_SEQUENCES_FOR_TEST = 6     # the smallest n at which Wilcoxon can reach p < 
 BOOTSTRAP_SAMPLES = 10000
 
 
-def per_sequence(method: str, dataset: str) -> dict[str, dict[str, float]]:
-    path = RESULTS_ROOT / f"{method}_{dataset.lower()}_{DETECTORS[0].lower()}" / "per_sequence_metrics.csv"
+V2_LEARNED = {
+    "v2_hybrid_q7_s42": "Learned hybrid (Q7), seed 42",
+    "v2_hybrid_q7_s1": "Learned hybrid (Q7), seed 1",
+    "v2_hybrid_q7_s2": "Learned hybrid (Q7), seed 2",
+    "v2_innovation_q7_s42": "Learned innovation (Q7)",
+    "v2_thesis_proxy_s42": "Thesis proxy (Q4)",
+}
+V2_BASELINES = {
+    "v2_ocsort": "Fixed KF (OC-SORT)",
+    "v2_fitted": "Fixed KF (fitted per dataset)",
+    "v2_fitted_pooled": "Fixed KF (fitted on all)",
+}
+
+
+def per_sequence(method: str, dataset: str, detector: str | None = None) -> dict[str, dict[str, float]]:
+    detector = detector or DETECTORS[0]
+    path = RESULTS_ROOT / f"{method}_{dataset.lower()}_{detector.lower()}" / "per_sequence_metrics.csv"
     if not path.exists():
         return {}
     with path.open(encoding="utf-8") as f:
@@ -60,6 +76,11 @@ def compare(differences: np.ndarray, rng: np.random.Generator) -> dict:
 
 
 def main(args: argparse.Namespace) -> None:
+    global RESULTS_ROOT, DETECTORS, LEARNED, BASELINES
+    if args.v2:
+        import run_v2_matrix
+        RESULTS_ROOT, DETECTORS = run_v2_matrix.RESULTS_ROOT, (run_v2_matrix.DETECTOR,)
+        LEARNED, BASELINES = V2_LEARNED, V2_BASELINES
     rng = np.random.default_rng(args.seed)
     rows = []
     for learned, learned_name in LEARNED.items():
@@ -114,4 +135,5 @@ def main(args: argparse.Namespace) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--v2", action="store_true", help="v2 protocol results (run_v2_matrix.py)")
     main(parser.parse_args())
